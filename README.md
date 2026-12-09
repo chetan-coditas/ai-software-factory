@@ -1,5 +1,7 @@
 # Software Factory Dashboard
 
+[![GitHub](https://img.shields.io/badge/GitHub-chetan--coditas%2Fai--software--factory-181717?logo=github)](https://github.com/chetan-coditas/ai-software-factory)
+
 A local web dashboard that connects to any git repository on disk, accepts a
 plain-text problem statement, and drives it through a full pipeline —
 **Coding → Testing → Review → Done → Push & PR → Merge** — using
