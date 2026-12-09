@@ -1,0 +1,13 @@
+{
+  "name": "sf-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local kanban dashboard that drives connected repos through the SF pipeline via OpenCode",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}

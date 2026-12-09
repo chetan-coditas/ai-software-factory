@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SF Dashboard</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>Software Factory</h1>
+    <span class="subtitle">local · auto-advancing pipeline</span>
+  </header>
+
+  <main>
+    <section class="panel" id="repos-panel">
+      <h2>Connected repos</h2>
+      <form id="repo-form" class="inline-form">
+        <input type="text" id="repo-path" placeholder="e.g. /Users/you/projects/my-app" required />
+        <input type="text" id="repo-name" placeholder="nickname (optional), e.g. my-app" />
+        <button type="submit">Connect</button>
+      </form>
+      <div id="repo-error" class="error"></div>
+      <ul id="repo-list" class="repo-list"></ul>
+    </section>
+
+    <section class="panel" id="task-panel">
+      <h2>New task</h2>
+      <form id="task-form" class="inline-form stacked">
+        <select id="task-repo" required></select>
+        <textarea id="task-problem" placeholder="Describe what to build or fix, e.g.: Add a function parse_date(s) to utils.py that parses &quot;YYYY-MM-DD&quot; strings into date objects and raises ValueError on invalid input, with unit tests for valid and invalid cases." rows="3" required></textarea>
+        <button type="submit">Run through factory</button>
+      </form>
+      <div id="task-error" class="error"></div>
+    </section>
+
+    <section class="board">
+      <div class="column" data-stage="queued"><h3>Queued</h3><div class="cards"></div></div>
+      <div class="column" data-stage="plan"><h3>Plan</h3><div class="cards"></div></div>
+      <div class="column" data-stage="coding"><h3>Coding</h3><div class="cards"></div></div>
+      <div class="column" data-stage="testing"><h3>Testing</h3><div class="cards"></div></div>
+      <div class="column" data-stage="review"><h3>Review</h3><div class="cards"></div></div>
+      <div class="column" data-stage="done"><h3>Done</h3><div class="cards"></div></div>
+      <div class="column" data-stage="blocked"><h3>Blocked</h3><div class="cards"></div></div>
+      <div class="column" data-stage="error"><h3>Error</h3><div class="cards"></div></div>
+    </section>
+  </main>
+
+  <div id="detail-overlay" class="overlay hidden">
+    <div class="detail-panel">
+      <button id="detail-close" class="close-btn">&times;</button>
+      <h2 id="detail-title"></h2>
+      <div id="detail-meta"></div>
+      <div id="detail-plan"></div>
+      <h3>Decision log</h3>
+      <div id="detail-decisions" class="decision-log"></div>
+      <h3>Log</h3>
+      <pre id="detail-log"></pre>
+      <div id="detail-test"></div>
+      <div id="detail-review"></div>
+      <div id="detail-pr" class="pr-actions"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
