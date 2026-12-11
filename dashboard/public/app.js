@@ -11,6 +11,24 @@ const PHASE_ORDER = ['businessAnalyst', 'architect', 'development', 'testing', '
 
 function $(sel) { return document.querySelector(sel); }
 
+// api() waits as long as the browser will. For anything destructive that
+// is the wrong behaviour: a request that never answers leaves the button
+// reading "Removing..." for ever, with nothing said about why.
+async function apiWithTimeout(path, opts, ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await api(path, { ...opts, signal: controller.signal });
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      throw new Error(`No response from the server after ${Math.round(ms / 1000)}s — nothing was removed. Check the server is still running.`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function api(path, opts) {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
@@ -246,19 +264,93 @@ function cardHtml(task) {
 
   const div = document.createElement('div');
   div.className = `project-card${needsInput ? ' needs-input' : ''}`;
+  // Only a finished project can be removed; the server refuses a running
+  // one, so offering the control would just produce an error.
+  const removable = ['done', 'blocked', 'error'].includes(task.stage);
+
   div.innerHTML = `
     <div class="project-card-header">
       <span class="project-slug">${escapeHtml(task.slug)}</span>
       ${needsInput ? `<span class="status-badge status-awaiting">${task.stage === 'awaiting_clarification' ? 'Needs Answer' : 'Needs Approval'}</span>` : ''}
       ${task.stage === 'error' || task.stage === 'blocked' ? `<span class="status-badge status-blocked">${escapeHtml(statusLabel(task.stage))}</span>` : ''}
+      ${removable ? `<button class="card-remove" type="button" aria-label="Remove ${escapeHtml(task.slug)}" title="Remove this project">&times;</button>` : ''}
     </div>
     <p class="project-problem">${escapeHtml(excerpt)}</p>
     <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
     <div class="project-card-footer">${escapeHtml(repoName(task.repoId))}</div>
   `;
+
   div.onclick = () => openDetail(task.id);
+
+  if (removable) {
+    // A board column is ~150px wide, far too narrow for a confirmation laid
+    // out inside the card — the first version wrapped the branch name over
+    // four lines and pushed its own buttons out of the card. One centred
+    // dialog instead, which has room whatever the column width.
+    div.querySelector('.card-remove').onclick = (e) => {
+      e.stopPropagation();
+      openRemoveDialog(task);
+    };
+  }
+
   return div;
 }
+
+// ---------- remove dialog ----------
+
+let removeTarget = null;
+
+function openRemoveDialog(task) {
+  removeTarget = task;
+  $('#remove-slug').textContent = task.slug;
+  $('#remove-branch-name').textContent = task.branch || '(none)';
+  $('#remove-drop-branch').checked = false;
+  $('#remove-error').textContent = '';
+  const btn = $('#remove-confirm');
+  btn.disabled = false;
+  btn.textContent = 'Remove';
+  $('#remove-overlay').classList.remove('hidden');
+}
+
+function closeRemoveDialog() {
+  removeTarget = null;
+  $('#remove-overlay').classList.add('hidden');
+}
+
+$('#remove-cancel').onclick = closeRemoveDialog;
+$('#remove-cancel-x').onclick = closeRemoveDialog;
+$('#remove-overlay').onclick = (e) => {
+  if (e.target === $('#remove-overlay')) closeRemoveDialog();
+};
+
+$('#remove-confirm').onclick = async () => {
+  if (!removeTarget) return;
+  const task = removeTarget;
+  const dropBranch = $('#remove-drop-branch').checked;
+  const btn = $('#remove-confirm');
+  const err = $('#remove-error');
+  btn.disabled = true;
+  btn.textContent = 'Removing...';
+  err.textContent = '';
+  try {
+    const result = await apiWithTimeout(
+      `/api/tasks/${task.id}?deleteBranch=${dropBranch}`,
+      { method: 'DELETE' },
+      20000
+    );
+    state.tasks.delete(task.id);
+    closeRemoveDialog();
+    renderBoard();
+    if (dropBranch && result.branch && !result.branchDeleted) {
+      alert(`Project removed. Branch ${result.branch} was kept: ${result.branchKeptReason || 'it holds unmerged commits'}.`);
+    }
+  } catch (e) {
+    // Never leave the button sitting on "Removing..." with no explanation.
+    err.textContent = e.message;
+    btn.disabled = false;
+    btn.textContent = 'Remove';
+  }
+};
 
 function renderBoard() {
   const container = $('#project-board');
@@ -355,17 +447,24 @@ function renderDeleteRow(task) {
 
   const btn = $('#delete-project');
   const err = $('#delete-project-error');
+  const dropBranchEl = $('#delete-project-branch');
   err.textContent = '';
+  dropBranchEl.checked = false;
+  $('#delete-project-branch-name').textContent = task.branch || '(none)';
   btn.onclick = async () => {
-    if (!confirm(`Delete "${task.slug}"?\n\nIt is removed from the dashboard, and its branch ${task.branch || '(none)'} is deleted if it holds no unmerged commits. This cannot be undone.`)) return;
+    const dropBranch = dropBranchEl.checked;
+    const branchLine = dropBranch
+      ? `Its branch ${task.branch || '(none)'} will also be deleted, unless it holds unmerged commits.`
+      : `Its branch ${task.branch || '(none)'} will be kept.`;
+    if (!confirm(`Delete "${task.slug}"?\n\n${branchLine}\n\nThis cannot be undone.`)) return;
     btn.disabled = true;
     btn.textContent = 'Deleting...';
     try {
-      const result = await api(`/api/tasks/${task.id}`, { method: 'DELETE' });
+      const result = await apiWithTimeout(`/api/tasks/${task.id}?deleteBranch=${dropBranch}`, { method: 'DELETE' }, 20000);
       state.tasks.delete(task.id);
       showView('dashboard');
       renderBoard();
-      if (result.branch && !result.branchDeleted) {
+      if (dropBranch && result.branch && !result.branchDeleted) {
         alert(`Project deleted. Branch ${result.branch} was kept: ${result.branchKeptReason || 'it holds unmerged commits'}.`);
       }
     } catch (e) {

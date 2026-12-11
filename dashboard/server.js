@@ -22,11 +22,17 @@ const ENV_FILE = path.join(WORKSPACE_ROOT, '.env');
 // does not advertise tool-calling and so cannot drive an agent.
 // Both ids below were checked against the live /api/v1/models endpoint on
 // 2026-12-11: free, and listing "tools" in supported_parameters. The
-// fallback is deliberately a different vendor from the primary.
+// fallback was deliberately a different vendor from the primary, until
+// that turned out to be the wrong trade: on 2026-12-11 both free Google
+// models (gemma-4-31b, gemma-4-26b) and liquid/lfm-3 answered
+// "temporarily rate-limited upstream", while both nvidia ones answered
+// normally. A fallback exists for the moment the primary is rate-limited,
+// so a fallback that is itself rate-limited is no fallback at all — a
+// working same-vendor model beats a broken different-vendor one.
 // Re-check https://openrouter.ai/models?max_price=0 if calls start failing;
 // per-agent overrides can also be set from the dashboard's Settings page.
 const DEFAULT_AGENT_MODEL = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
-const FALLBACK_MODEL = 'openrouter/google/gemma-4-31b-it:free';
+const FALLBACK_MODEL = 'openrouter/nvidia/nemotron-3.5-lightning:free';
 const RATE_LIMIT_PATTERNS = [
   /rate-?limited/i,
   /rate limit exceeded/i,
@@ -1415,11 +1421,14 @@ app.post('/api/tasks', (req, res) => {
 // edit data/tasks.json by hand, because the running process holds tasks in
 // memory and rewrites that file on every change.
 //
-// The task's branch is deleted too, but only with `git branch -d`, never
-// -D: git itself refuses to remove a branch holding commits that are not
-// merged, so a project whose work was never merged keeps its branch and
-// says so. Deleting the dashboard's record must never be able to destroy
-// code the factory wrote.
+// The branch is kept unless ?deleteBranch=true is passed. Removing a card
+// from a board and deleting a git branch are different-sized actions, and
+// only one of them is what someone tidying up usually means — so the git
+// side never happens on its own.
+//
+// Even when asked for, the branch goes with `git branch -d`, never -D: git
+// refuses to remove a branch holding unmerged commits, so a project whose
+// work never merged keeps its branch and says so.
 app.delete('/api/tasks/:id', (req, res) => {
   const index = tasks.findIndex((t) => t.id === req.params.id);
   if (index === -1) return res.status(404).json({ error: 'task not found' });
@@ -1435,9 +1444,12 @@ app.delete('/api/tasks/:id', (req, res) => {
 
   let branchDeleted = false;
   let branchKeptReason = null;
+  const wantsBranchGone = String(req.query.deleteBranch || '').toLowerCase() === 'true';
   const repo = repos.find((r) => r.id === task.repoId);
 
-  if (task.branch && repo && isGitRepo(repo.path)) {
+  if (!wantsBranchGone) {
+    branchKeptReason = task.branch ? 'not requested' : null;
+  } else if (task.branch && repo && isGitRepo(repo.path)) {
     try {
       const current = git(repo.path, 'rev-parse --abbrev-ref HEAD').trim();
       if (current === task.branch) {
