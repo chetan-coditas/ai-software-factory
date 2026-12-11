@@ -427,7 +427,7 @@ $('#remove-confirm').onclick = async () => {
 // read the footer.
 function setActiveRepo(repoId) {
   state.activeRepoId = repoId;
-  // The New Project form follows the board, so "which repo" is answered
+  // The task form follows the board, so "which repo" is answered
   // once rather than in two places that can disagree.
   const select = $('#task-repo');
   if (select && repoId) select.value = repoId;
@@ -438,7 +438,7 @@ function setActiveRepo(repoId) {
 // The heading is the whole indication of which repo the board is showing.
 // A separate row of repo pills beside it said the same thing twice.
 // Switching happens where the repos already are: the Connected Repositories
-// list, and the New Project dropdown.
+// list, and the task form's dropdown.
 function renderBoardRepoName() {
   const nameEl = $('#board-repo-name');
   if (!nameEl) return;
