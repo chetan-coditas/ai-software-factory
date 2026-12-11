@@ -87,12 +87,14 @@ const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || '/Users/coditas/.openco
 // Default ON; set AUTONOMOUS=false in .env for the supervised behaviour.
 const AUTONOMOUS = String(process.env.AUTONOMOUS ?? 'true').toLowerCase() !== 'false';
 
-// A run is hands-off if the project was marked so when it was started, or
-// if this server is running autonomously by default. Asked in one place so
-// the Business Analyst and the Architect can never disagree about it
-// mid-run.
+// Hands-off is the project's own setting, chosen when it was started, and
+// nothing else overrides it. AUTONOMOUS only decides how the checkbox
+// starts out for a NEW project — it must not force an existing one, or
+// unticking the box would do nothing and the choice would be a lie.
+// Asked in one place so the Business Analyst and the Architect can never
+// disagree about it mid-run.
 function isHandsOff(task) {
-  return !!(task && task.handsOff) || AUTONOMOUS;
+  return !!(task && task.handsOff);
 }
 // Even when supervised, a gate must not wait forever: an unanswered prompt
 // used to hang the task for the life of the process.
@@ -100,8 +102,8 @@ const HUMAN_GATE_TIMEOUT_MS = Number(process.env.HUMAN_GATE_TIMEOUT_MS || 15 * 6
 
 console.log(
   AUTONOMOUS
-    ? 'Mode: AUTONOMOUS — no human gates. Plans auto-approve; the BA decides rather than asking.'
-    : `Mode: SUPERVISED — human gates active, each timing out after ${Math.round(HUMAN_GATE_TIMEOUT_MS / 60000)} min.`
+    ? 'New projects default to Hands-Off (no gates; plans auto-approve). Untick the box to run one interactively.'
+    : `New projects default to Interactive — human gates active, each timing out after ${Math.round(HUMAN_GATE_TIMEOUT_MS / 60000)} min.`
 );
 
 if (!process.env.OPENROUTER_API_KEY) {
@@ -1512,11 +1514,9 @@ app.post('/api/tasks', (req, res) => {
     repoId,
     slug,
     problemStatement,
-    // Recorded as it will actually run, not merely as it was ticked. With
-    // AUTONOMOUS set, an unticked box still produces a hands-off run — and
-    // a card and a judge's report that called that "Interactive" would be
-    // stating the opposite of what happened.
-    handsOff: !!handsOff || AUTONOMOUS,
+    // Exactly what was asked for. The form decides what the box starts as;
+    // whatever it says when Start is pressed is what runs.
+    handsOff: !!handsOff,
     stage: 'queued',
     log: [],
     createdAt: Date.now(),

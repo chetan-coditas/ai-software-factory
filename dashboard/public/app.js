@@ -1069,21 +1069,14 @@ function connectEvents() {
   };
 }
 
-// A server started with AUTONOMOUS runs every project hands-off whatever
-// the box says, so show it ticked and disabled rather than letting the form
-// imply a choice that is not being offered.
+// AUTONOMOUS sets only how the box STARTS for a new project. It stays
+// editable: a ticked box you cannot untick is not an option, and the server
+// now honours whatever it says at the moment Start is pressed.
 function applyHandsOffMode(autonomous) {
   const box = $('#task-hands-off');
-  if (!box || !autonomous) return;
-  box.checked = true;
-  box.disabled = true;
-  const label = box.closest('label');
-  if (label && !label.querySelector('.hands-off-forced')) {
-    const note = document.createElement('span');
-    note.className = 'hands-off-forced';
-    note.textContent = ' — this server runs every project hands-off';
-    label.appendChild(note);
-  }
+  if (!box) return;
+  box.checked = !!autonomous;
+  box.disabled = false;
 }
 
 (async function init() {

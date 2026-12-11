@@ -555,7 +555,3 @@ main { width: 100%; padding: 20px 16px; }
 
 .card-finish:hover { background: #fffbeb; color: #b45309; }
 
-.hands-off-forced {
-  color: var(--coditas-grey-1);
-  font-size: 0.78rem;
-}
