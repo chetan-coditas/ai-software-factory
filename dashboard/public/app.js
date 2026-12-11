@@ -301,7 +301,6 @@ function cardHtml(task) {
     </div>
     <p class="project-problem">${escapeHtml(excerpt)}</p>
     <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
-    <div class="project-card-footer">${escapeHtml(repoName(task.repoId))}</div>
   `;
 
   div.onclick = () => openDetail(task.id);

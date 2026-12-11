@@ -181,8 +181,6 @@ main { width: 100%; padding: 20px 16px; }
 .project-problem { color: var(--coditas-grey-1); font-size: 0.68rem; margin: 3px 0 6px; overflow-wrap: break-word; }
 .progress-bar { background: var(--coditas-grey-2); border-radius: 6px; height: 5px; overflow: hidden; margin-bottom: 6px; }
 .progress-fill { background: var(--coditas-gradient); height: 100%; border-radius: 6px; transition: width 0.3s; }
-.project-card-footer { font-size: 0.62rem; color: var(--coditas-grey-1); overflow-wrap: break-word; }
-
 .status-badge {
   font: 600 0.6rem/1 var(--coditas-font-body); padding: 3px 7px; border-radius: 999px;
   text-transform: uppercase; letter-spacing: 0.03em; white-space: nowrap;
