@@ -331,7 +331,10 @@ function renderDetail(task) {
 
   renderClarificationBox(task);
   renderApprovalBox(task);
+  renderChangeRequestBox(task);
+  renderChangeRequestList(task);
   renderPhaseTimeline(task);
+  renderAssumptions(task);
   renderDoneBox(task);
   renderDecisionLog(task);
 
@@ -435,6 +438,84 @@ function renderDoneBox(task) {
     };
   } else {
     box.classList.add('hidden');
+  }
+}
+
+function renderChangeRequestBox(task) {
+  const box = $('#change-request-box');
+  // Available once the project has actually started — there is a branch to
+  // amend — and right through to Done, which is when a late change request
+  // is most likely to arrive.
+  // Mirrors the server's rule: once a branch exists there is something to
+  // amend — including a run that errored, which is exactly when you most
+  // want to correct the brief and go again.
+  const canAmend = !!task.branch;
+  box.classList.toggle('hidden', !canAmend);
+  if (!canAmend) return;
+
+  const btn = $('#submit-change-request');
+  const input = $('#change-request-text');
+  const err = $('#change-request-error');
+  err.textContent = '';
+  btn.onclick = async () => {
+    const text = input.value.trim();
+    if (!text) {
+      err.textContent = 'Describe the change first.';
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = 'Sending...';
+    try {
+      const result = await api(`/api/tasks/${task.id}/change-request`, {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      });
+      input.value = '';
+      err.textContent = result.queuedBehindCurrentRun
+        ? 'Accepted — it will be applied as soon as the current phase finishes.'
+        : 'Accepted — re-running from Development now.';
+      const updated = await api(`/api/tasks/${task.id}`);
+      renderDetail(updated);
+    } catch (e) {
+      err.textContent = e.message;
+    }
+    btn.disabled = false;
+    btn.textContent = 'Send Change Request';
+  };
+}
+
+function renderChangeRequestList(task) {
+  const el = $('#change-request-list');
+  el.innerHTML = '';
+  const crs = task.changeRequests || [];
+  for (const [i, cr] of crs.entries()) {
+    const div = document.createElement('div');
+    div.className = 'cr-entry';
+    const time = new Date(cr.ts).toLocaleTimeString();
+    div.innerHTML = `
+      <div class="cr-head">Change request ${i + 1} &middot; received ${time} during ${escapeHtml(cr.receivedAtStage)}</div>
+      <div class="cr-text">${escapeHtml(cr.text)}</div>
+      <div class="cr-note">Applied on the existing branch from ${escapeHtml(cr.absorbedFrom)} &mdash; not restarted.</div>
+    `;
+    el.appendChild(div);
+  }
+}
+
+function renderAssumptions(task) {
+  const section = $('#assumptions-section');
+  const el = $('#detail-assumptions');
+  const entries = task.assumptions || [];
+  section.classList.toggle('hidden', entries.length === 0);
+  if (!entries.length) return;
+  el.innerHTML = '';
+  for (const entry of entries) {
+    const div = document.createElement('div');
+    div.className = 'assumption-entry';
+    div.innerHTML = `
+      <div class="assumption-text">${escapeHtml(entry.assumption)}</div>
+      <div class="assumption-why">${escapeHtml(entry.rationale)}</div>
+    `;
+    el.appendChild(div);
   }
 }
 

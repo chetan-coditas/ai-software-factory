@@ -73,6 +73,22 @@ loadEnvFile(ENV_FILE);
 // Declared after loadEnvFile so OPENCODE_BIN_DIR can be set in .env.
 const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || '/Users/coditas/.opencode/bin';
 
+// AUTONOMOUS mode removes every human gate: the Business Analyst commits to
+// documented assumptions instead of asking, and the Architect's plan is
+// auto-approved. Required for an unattended run — with the gates in place a
+// hands-off pipeline stops at the Architect and never resumes.
+// Default ON; set AUTONOMOUS=false in .env for the supervised behaviour.
+const AUTONOMOUS = String(process.env.AUTONOMOUS ?? 'true').toLowerCase() !== 'false';
+// Even when supervised, a gate must not wait forever: an unanswered prompt
+// used to hang the task for the life of the process.
+const HUMAN_GATE_TIMEOUT_MS = Number(process.env.HUMAN_GATE_TIMEOUT_MS || 15 * 60 * 1000);
+
+console.log(
+  AUTONOMOUS
+    ? 'Mode: AUTONOMOUS — no human gates. Plans auto-approve; the BA decides rather than asking.'
+    : `Mode: SUPERVISED — human gates active, each timing out after ${Math.round(HUMAN_GATE_TIMEOUT_MS / 60000)} min.`
+);
+
 if (!process.env.OPENROUTER_API_KEY) {
   console.warn('WARNING: OPENROUTER_API_KEY not set (checked env and ' + ENV_FILE + '). opencode calls will fail.');
 }
@@ -156,6 +172,30 @@ function recordDecision(task, stage, decision, rationale) {
   broadcastTask(task);
 }
 
+// An assumption is a decision the factory made WITHOUT being asked, because
+// nobody was there to answer. Kept as its own list, not buried in the log:
+// an unattended run is only trustworthy if every unprompted call it made is
+// visible afterwards.
+function recordAssumption(task, stage, assumption, rationale) {
+  task.assumptions = task.assumptions || [];
+  task.assumptions.push({ ts: Date.now(), stage, assumption, rationale: rationale || '' });
+  recordDecision(task, stage, `Assumption: ${assumption}`, rationale);
+}
+
+// What every agent should actually build: the original statement plus any
+// change requests that have landed since. Change requests are kept as their
+// own records rather than concatenated into problemStatement, so the report
+// can show WHEN each one arrived and which phase absorbed it — but the
+// agents always see one combined brief.
+function effectiveBrief(task) {
+  const crs = task.changeRequests || [];
+  if (!crs.length) return task.problemStatement;
+  const amendments = crs
+    .map((cr, i) => `CHANGE REQUEST ${i + 1} (received after work had already started):\n${cr.text}`)
+    .join('\n\n');
+  return `${task.problemStatement}\n\n--- AMENDMENTS ---\n\nThese arrived mid-build. The existing implementation stays; apply these changes on top of it. Do not restart from scratch.\n\n${amendments}`;
+}
+
 // ---------- phase tracking ----------
 
 function initPhases(task) {
@@ -195,9 +235,18 @@ function setPhaseOutput(task, name, output) {
 
 const pendingResolvers = new Map();
 
-function waitForResume(taskId) {
+function waitForResume(taskId, onTimeout) {
   return new Promise((resolve) => {
-    pendingResolvers.set(taskId, resolve);
+    const timer = setTimeout(() => {
+      if (pendingResolvers.get(taskId) !== wrapped) return;
+      pendingResolvers.delete(taskId);
+      resolve(typeof onTimeout === 'function' ? onTimeout() : onTimeout);
+    }, HUMAN_GATE_TIMEOUT_MS);
+    const wrapped = (payload) => {
+      clearTimeout(timer);
+      resolve(payload);
+    };
+    pendingResolvers.set(taskId, wrapped);
   });
 }
 
@@ -714,7 +763,7 @@ async function runBusinessAnalystPhase(repo, task) {
   if (task.stage === 'awaiting_clarification' && task.pendingQuestion) {
     appendLog(task, 'businessAnalysis', '\n[factory] Resumed after a server restart — still waiting on your answer.\n');
     const question = task.pendingQuestion;
-    const answer = await waitForResume(task.id);
+    const answer = await waitForResume(task.id, () => '(no answer given — proceeding on the agent\'s own judgement)');
     task.clarifications.push({ question, answer, ts: Date.now() });
     task.pendingQuestion = null;
     saveTasks();
@@ -722,17 +771,28 @@ async function runBusinessAnalystPhase(repo, task) {
   setStage(task, 'businessAnalysis');
 
   while (true) {
-    const mustFinishNow = task.clarifications.length >= MAX_CLARIFICATION_ROUNDS;
-    const result = await runOpenCode(repo.path, buildBusinessAnalystPrompt(task.problemStatement, task.clarifications, mustFinishNow), task, 'businessAnalyst');
+    const mustFinishNow = AUTONOMOUS || task.clarifications.length >= MAX_CLARIFICATION_ROUNDS;
+    const result = await runOpenCode(repo.path, buildBusinessAnalystPrompt(effectiveBrief(task), task.clarifications, mustFinishNow), task, 'businessAnalyst');
     const text = result.text || '';
     const questionMatch = /QUESTION:\s*(.+)/i.exec(text);
+
+    if (questionMatch && AUTONOMOUS) {
+      // mustFinishNow told it to decide, and it asked regardless. Record the
+      // open question as an assumption rather than stalling the run.
+      recordAssumption(
+        task,
+        'businessAnalysis',
+        `Proceeded without an answer to: ${questionMatch[1].trim()}`,
+        'Autonomous run — no human available to answer; the Business Analyst used its own judgement.'
+      );
+    }
 
     if (questionMatch && !mustFinishNow) {
       const question = questionMatch[1].trim();
       task.pendingQuestion = question;
       setStage(task, 'awaiting_clarification');
       recordDecision(task, 'businessAnalysis', 'Asked clarifying question', question);
-      const answer = await waitForResume(task.id);
+      const answer = await waitForResume(task.id, () => '(no answer given — proceeding on the agent\'s own judgement)');
       task.clarifications.push({ question, answer, ts: Date.now() });
       task.pendingQuestion = null;
       setStage(task, 'businessAnalysis');
@@ -758,7 +818,9 @@ async function runArchitectPhase(repo, task) {
   // for the approval decision instead of redrafting.
   if (task.stage === 'awaiting_approval' && task.planApproval && task.planApproval.status === 'pending') {
     appendLog(task, 'architecture', '\n[factory] Resumed after a server restart — still waiting on plan approval.\n');
-    const decision = await waitForResume(task.id);
+    const decision = AUTONOMOUS
+      ? { approved: true, timedOut: true }
+      : await waitForResume(task.id, () => ({ approved: true, timedOut: true }));
     if (decision.approved) {
       task.planApproval.status = 'approved';
       recordDecision(task, 'architecture', 'Plan approved', 'Human reviewer approved the plan.');
@@ -783,7 +845,7 @@ async function runArchitectPhase(repo, task) {
 
   while (true) {
     const feedback = task.planApproval.round > 0 ? task.planApproval.feedback : null;
-    const result = await runOpenCode(repo.path, buildArchitectPrompt(task.problemStatement, task.requirementsDoc, planFileName, feedback), task, 'architect');
+    const result = await runOpenCode(repo.path, buildArchitectPrompt(effectiveBrief(task), task.requirementsDoc, planFileName, feedback), task, 'architect');
     commitIfChanges(repo.path, `SF: ${task.slug} - plan (round ${task.planApproval.round + 1})`);
     const approachMatch = /APPROACH:\s*(.*)/i.exec(result.text || '');
     const riskMatch = /RISK:\s*(.*)/i.exec(result.text || '');
@@ -797,8 +859,30 @@ async function runArchitectPhase(repo, task) {
     saveTasks();
     recordDecision(task, 'architecture', `Plan drafted (round ${task.planApproval.round + 1})`, task.planResult.approach || '(no APPROACH line parsed)');
 
+    if (AUTONOMOUS) {
+      task.planApproval.status = 'approved';
+      recordAssumption(
+        task,
+        'architecture',
+        'Plan approved without human review',
+        task.planResult.approach || 'Autonomous run — the Architect\'s plan was accepted as drafted.'
+      );
+      setPhase(task, 'architect', 'complete');
+      setStage(task, 'architecture');
+      return;
+    }
+
     setStage(task, 'awaiting_approval');
-    const decision = await waitForResume(task.id);
+    const decision = await waitForResume(task.id, () => ({ approved: true, timedOut: true }));
+
+    if (decision.timedOut) {
+      recordAssumption(
+        task,
+        'architecture',
+        'Plan approved after review timed out',
+        `No decision within ${Math.round(HUMAN_GATE_TIMEOUT_MS / 60000)} minutes — proceeding rather than stalling the run.`
+      );
+    }
 
     if (decision.approved) {
       task.planApproval.status = 'approved';
@@ -826,7 +910,7 @@ async function runArchitectPhase(repo, task) {
 async function runDevelopmentPhase(repo, task) {
   setStage(task, 'development');
   setPhase(task, 'development', 'active');
-  const result = await runOpenCode(repo.path, buildDevelopmentPrompt(task.problemStatement, task.planResult ? task.planResult.raw : null), task, 'development');
+  const result = await runOpenCode(repo.path, buildDevelopmentPrompt(effectiveBrief(task), task.planResult ? task.planResult.raw : null), task, 'development');
   commitIfChanges(repo.path, `SF: ${task.slug} - implement`);
   setPhaseOutput(task, 'development', truncate(result.text || '', 2000));
   setPhase(task, 'development', 'complete');
@@ -838,7 +922,7 @@ async function runTestingPhase(repo, task) {
   setStage(task, 'testing');
   setPhase(task, 'testing', 'active');
 
-  const coverageResult = await runOpenCode(repo.path, buildTestingAgentPrompt(task.problemStatement), task, 'testing');
+  const coverageResult = await runOpenCode(repo.path, buildTestingAgentPrompt(effectiveBrief(task)), task, 'testing');
   commitIfChanges(repo.path, `SF: ${task.slug} - testing (coverage)`);
   recordDecision(task, 'testing', 'Test coverage reviewed/extended', truncate(coverageResult.text || '', 300));
 
@@ -875,7 +959,7 @@ async function runTestingPhase(repo, task) {
     attempt++;
     if (attempt > MAX_TEST_RETRIES) break;
     appendLog(task, 'testing', `Tests failed — Development agent attempting fix (${attempt}/${MAX_TEST_RETRIES}).\n`);
-    await runOpenCode(repo.path, buildDevelopmentFixPrompt(task.problemStatement, task.testResult.output), task, 'development');
+    await runOpenCode(repo.path, buildDevelopmentFixPrompt(effectiveBrief(task), task.testResult.output), task, 'development');
     commitIfChanges(repo.path, `SF: ${task.slug} - fix attempt ${attempt}`);
   }
 
@@ -894,7 +978,7 @@ async function runCodeReviewPhase(repo, task) {
 
   while (true) {
     const diff = diffAgainstBase(repo.path, task.baseBranch);
-    const result = await runOpenCode(repo.path, buildCodeReviewPrompt(task.problemStatement, diff), task, 'codeReview');
+    const result = await runOpenCode(repo.path, buildCodeReviewPrompt(effectiveBrief(task), diff), task, 'codeReview');
     const verdictMatch = /VERDICT:\s*(CLEAN|ISSUES)/i.exec(result.text || '');
     const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : 'UNKNOWN';
     task.reviewResult = { verdict, findings: truncate(result.text || '', 4000), attempt: reviewAttempt };
@@ -915,7 +999,7 @@ async function runCodeReviewPhase(repo, task) {
     recordDecision(task, 'codeReview', 'Review: ISSUES (retrying)', truncate(result.text || '', 300));
     reviewAttempt++;
     appendLog(task, 'codeReview', `Review flagged issues — Development agent fixing (attempt ${reviewAttempt}/${MAX_REVIEW_RETRIES}).\n`);
-    await runOpenCode(repo.path, buildCodeReviewFixPrompt(task.problemStatement, task.reviewResult.findings), task, 'development');
+    await runOpenCode(repo.path, buildCodeReviewFixPrompt(effectiveBrief(task), task.reviewResult.findings), task, 'development');
     commitIfChanges(repo.path, `SF: ${task.slug} - review fix attempt ${reviewAttempt}`);
 
     if (task.testCommand) {
@@ -1014,7 +1098,13 @@ async function runTask(task) {
     architecture: 1, awaiting_approval: 1,
     development: 2, testing: 3, codeReview: 4, documentation: 5,
   };
-  const startIndex = resuming ? (RESUME_INDEX[task.stage] ?? 0) : 0;
+  const resumeKey = task.resumeFrom || task.stage;
+  const startIndex = resuming ? (RESUME_INDEX[resumeKey] ?? 0) : 0;
+  if (task.resumeFrom) {
+    appendLog(task, task.resumeFrom, `\n[factory] Re-entering at ${task.resumeFrom} with ${(task.changeRequests || []).length} change request(s) applied.\n`);
+    task.resumeFrom = null;
+    saveTasks();
+  }
 
   try {
     if (startIndex <= 0) await runBusinessAnalystPhase(repo, task);
@@ -1064,8 +1154,18 @@ async function runTask(task) {
 
 function buildReportData(task, repo) {
   return {
+    changeRequests: (task.changeRequests || []).map((cr, i) => ({
+      number: i + 1,
+      text: cr.text,
+      receivedAt: cr.ts,
+      receivedAtStage: cr.receivedAtStage,
+      absorbedFrom: cr.absorbedFrom,
+    })),
+    assumptions: task.assumptions || [],
     projectOverview: {
       problemStatement: task.problemStatement,
+      effectiveBrief: effectiveBrief(task),
+      autonomous: task.autonomous !== false,
       repo: repo ? repo.name : null,
       createdAt: task.createdAt,
       completedAt: task.updatedAt,
@@ -1221,12 +1321,114 @@ app.post('/api/tasks', (req, res) => {
     modelSwaps: 0,
     clarifications: [],
     pendingQuestion: null,
+    changeRequests: [],
+    assumptions: [],
+    autonomous: AUTONOMOUS,
   };
   tasks.push(task);
   saveTasks();
   broadcast('task-created', serializeTask(task));
   enqueueTask(task);
   res.json(serializeTask(task));
+});
+
+// A change request amends a project that is already under way (or already
+// finished) WITHOUT discarding it: same branch, same commits, same PR. The
+// alternative — starting a fresh project — would throw away everything built
+// so far and branch again off main.
+//
+// If the pipeline is still running, this does not interrupt it. The repo's
+// queue serialises work per repo, so the amended re-run starts the moment
+// the current pass finishes, which also avoids two passes writing to one
+// checkout at the same time.
+app.post('/api/tasks/:id/change-request', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'task not found' });
+
+  const { text } = req.body || {};
+  if (!text || !String(text).trim()) return res.status(400).json({ error: 'text is required' });
+
+  const repo = repos.find((r) => r.id === task.repoId);
+  if (!repo) return res.status(400).json({ error: 'Connected repo no longer exists' });
+
+  // A task that has not branched yet has not run a single agent, so there is
+  // nothing to re-enter: recording the change request is enough, because
+  // effectiveBrief() folds it into the very first prompt. Re-enqueuing here
+  // would run the pipeline twice — and the window is real, since a task
+  // starts the moment it is created.
+  const notStarted = !task.branch;
+  const inFlight = !['done', 'blocked', 'error'].includes(task.stage);
+
+  task.changeRequests = task.changeRequests || [];
+  task.changeRequests.push({
+    ts: Date.now(),
+    text: String(text).trim(),
+    receivedAtStage: task.stage,
+    absorbedFrom: 'development',
+  });
+
+  recordDecision(
+    task,
+    task.stage,
+    `Change request received (#${task.changeRequests.length})`,
+    notStarted
+      ? 'Arrived before the first agent ran — folded into the original brief.'
+      : `Arrived during ${task.stage}. Re-entering at Development on the existing branch ${task.branch} — no restart.`
+  );
+  appendLog(
+    task,
+    task.stage,
+    notStarted
+      ? `\n[factory] Change request #${task.changeRequests.length} received before the run started — folded into the brief.\n`
+      : `\n[factory] Change request #${task.changeRequests.length} received. Re-entering at Development on ${task.branch}.\n`
+  );
+
+  if (notStarted) {
+    saveTasks();
+    broadcastTask(task);
+    return res.json({
+      ok: true,
+      queuedBehindCurrentRun: true,
+      foldedIntoBrief: true,
+      changeRequests: task.changeRequests.length,
+      task: serializeTask(task),
+    });
+  }
+
+  // A merged PR cannot carry new commits, so the amended run opens a fresh
+  // one. An open PR just picks up the new commits on the same branch.
+  if (task.prStatus === 'merged') {
+    task.prUrl = null;
+    task.prNumber = null;
+    task.prStatus = null;
+  }
+  task.prError = null;
+
+  // Everything from Development onwards runs again; the Business Analyst and
+  // Architect keep their completed state and their outputs.
+  for (const key of ['development', 'testing', 'codeReview', 'documentation']) {
+    const phase = getPhase(task, key);
+    if (phase) {
+      phase.status = 'pending';
+      phase.startedAt = null;
+      phase.completedAt = null;
+    }
+  }
+  task.testResult = null;
+  task.reviewResult = null;
+
+  task.resumeFrom = 'development';
+  setStage(task, 'development');
+  saveTasks();
+  broadcastTask(task);
+  enqueueTask(task);
+
+  res.json({
+    ok: true,
+    queuedBehindCurrentRun: inFlight,
+    changeRequests: task.changeRequests.length,
+    task: serializeTask(task),
+  });
 });
 
 app.post('/api/tasks/:id/answer', (req, res) => {
@@ -1293,7 +1495,11 @@ app.get('/api/models', async (req, res) => {
 });
 
 app.get('/api/agent-config', (req, res) => {
-  res.json({ agents: AGENT_KEYS.map((k) => ({ key: k, label: AGENT_LABELS[k], model: agentModels[k] })) });
+  res.json({
+    autonomous: AUTONOMOUS,
+    humanGateTimeoutMs: HUMAN_GATE_TIMEOUT_MS,
+    agents: AGENT_KEYS.map((k) => ({ key: k, label: AGENT_LABELS[k], model: agentModels[k] })),
+  });
 });
 
 app.post('/api/agent-config', (req, res) => {

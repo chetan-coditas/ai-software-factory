@@ -70,8 +70,23 @@
         </div>
       </div>
 
+      <div id="change-request-box" class="action-box hidden">
+        <h3>Change Request</h3>
+        <p class="action-box-hint">Amends this project in place — same branch, same commits. The existing work is kept and the change is applied on top, re-entering at Development.</p>
+        <textarea id="change-request-text" rows="3" placeholder="What changed? e.g. Security must also capture the ID expiry date."></textarea>
+        <button id="submit-change-request" class="btn-primary">Send Change Request</button>
+        <div id="change-request-error" class="error"></div>
+      </div>
+
+      <div id="change-request-list" class="cr-list"></div>
+
       <h3 class="subsection-title">Phases</h3>
       <div id="phase-timeline" class="phase-timeline"></div>
+
+      <div id="assumptions-section" class="hidden">
+        <h3 class="subsection-title">Assumptions Made</h3>
+        <div id="detail-assumptions" class="assumption-log"></div>
+      </div>
 
       <div id="done-box" class="action-box done-box hidden">
         <h3>Project Complete</h3>
