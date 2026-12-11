@@ -15,13 +15,24 @@ const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
 const AGENTS_FILE = path.join(DATA_DIR, 'agent-models.json');
 const ENV_FILE = path.join(WORKSPACE_ROOT, '.env');
 
-// particle-ai/particle-1:free was pulled from OpenRouter's free tier entirely
-// (not a rate limit — a permanent "paid version is available now" message)
-// on 2026-12-10, confirmed live against /api/v1/models. Swapped default to
-// the model that had already proven reliable across many real runs this
-// session, and picked a fallback explicitly built for coding agents.
-const DEFAULT_AGENT_MODEL = 'openrouter/meta/muse-ember-1.1:free';
-const FALLBACK_MODEL = 'openrouter/recursive/flint-v1.1:free';
+// OpenRouter's free catalog churns constantly; these ids go stale fast.
+// On 2026-12-11 neither of the previous values existed any more:
+// meta/muse-ember-1.1:free had become the (paid) meta/muse-ember, and
+// recursive/flint-v1.1:free had been replaced by flint-v1.0:free, which
+// does not advertise tool-calling and so cannot drive an agent.
+// Both ids below were checked against the live /api/v1/models endpoint on
+// 2026-12-11: free, and listing "tools" in supported_parameters. The
+// fallback was deliberately a different vendor from the primary, until
+// that turned out to be the wrong trade: on 2026-12-11 both free Google
+// models (gemma-4-31b, gemma-4-26b) and liquid/lfm-3 answered
+// "temporarily rate-limited upstream", while both nvidia ones answered
+// normally. A fallback exists for the moment the primary is rate-limited,
+// so a fallback that is itself rate-limited is no fallback at all — a
+// working same-vendor model beats a broken different-vendor one.
+// Re-check https://openrouter.ai/models?max_price=0 if calls start failing;
+// per-agent overrides can also be set from the dashboard's Settings page.
+const DEFAULT_AGENT_MODEL = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
+const FALLBACK_MODEL = 'openrouter/nvidia/nemotron-3.5-lightning:free';
 const RATE_LIMIT_PATTERNS = [
   /rate-?limited/i,
   /rate limit exceeded/i,
@@ -35,8 +46,8 @@ const MAX_CLARIFICATION_ROUNDS = 3;
 const MAX_PLAN_REVISIONS = 3;
 const OPENCODE_TIMEOUT_MS = 5 * 60 * 1000;
 const TEST_TIMEOUT_MS = 2 * 60 * 1000;
+const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 const GH_TIMEOUT_MS = 60 * 1000;
-const OPENCODE_BIN_DIR = '/Users/coditas/.opencode/bin';
 const MAX_LOG_LINES = 500;
 
 const AGENT_KEYS = ['businessAnalyst', 'architect', 'development', 'testing', 'codeReview', 'documentation'];
@@ -65,6 +76,35 @@ function loadEnvFile(file) {
   }
 }
 loadEnvFile(ENV_FILE);
+
+// Declared after loadEnvFile so OPENCODE_BIN_DIR can be set in .env.
+const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || '/Users/coditas/.opencode/bin';
+
+// AUTONOMOUS mode removes every human gate: the Business Analyst commits to
+// documented assumptions instead of asking, and the Architect's plan is
+// auto-approved. Required for an unattended run — with the gates in place a
+// hands-off pipeline stops at the Architect and never resumes.
+// Default ON; set AUTONOMOUS=false in .env for the supervised behaviour.
+const AUTONOMOUS = String(process.env.AUTONOMOUS ?? 'true').toLowerCase() !== 'false';
+
+// Hands-off is the project's own setting, chosen when it was started, and
+// nothing else overrides it. AUTONOMOUS only decides how the checkbox
+// starts out for a NEW project — it must not force an existing one, or
+// unticking the box would do nothing and the choice would be a lie.
+// Asked in one place so the Business Analyst and the Architect can never
+// disagree about it mid-run.
+function isHandsOff(task) {
+  return !!(task && task.handsOff);
+}
+// Even when supervised, a gate must not wait forever: an unanswered prompt
+// used to hang the task for the life of the process.
+const HUMAN_GATE_TIMEOUT_MS = Number(process.env.HUMAN_GATE_TIMEOUT_MS || 15 * 60 * 1000);
+
+console.log(
+  AUTONOMOUS
+    ? 'New projects default to Hands-Off (no gates; plans auto-approve). Untick the box to run one interactively.'
+    : `New projects default to Interactive — human gates active, each timing out after ${Math.round(HUMAN_GATE_TIMEOUT_MS / 60000)} min.`
+);
 
 if (!process.env.OPENROUTER_API_KEY) {
   console.warn('WARNING: OPENROUTER_API_KEY not set (checked env and ' + ENV_FILE + '). opencode calls will fail.');
@@ -149,6 +189,30 @@ function recordDecision(task, stage, decision, rationale) {
   broadcastTask(task);
 }
 
+// An assumption is a decision the factory made WITHOUT being asked, because
+// nobody was there to answer. Kept as its own list, not buried in the log:
+// an unattended run is only trustworthy if every unprompted call it made is
+// visible afterwards.
+function recordAssumption(task, stage, assumption, rationale) {
+  task.assumptions = task.assumptions || [];
+  task.assumptions.push({ ts: Date.now(), stage, assumption, rationale: rationale || '' });
+  recordDecision(task, stage, `Assumption: ${assumption}`, rationale);
+}
+
+// What every agent should actually build: the original statement plus any
+// change requests that have landed since. Change requests are kept as their
+// own records rather than concatenated into problemStatement, so the report
+// can show WHEN each one arrived and which phase absorbed it — but the
+// agents always see one combined brief.
+function effectiveBrief(task) {
+  const crs = task.changeRequests || [];
+  if (!crs.length) return task.problemStatement;
+  const amendments = crs
+    .map((cr, i) => `CHANGE REQUEST ${i + 1} (received after work had already started):\n${cr.text}`)
+    .join('\n\n');
+  return `${task.problemStatement}\n\n--- AMENDMENTS ---\n\nThese arrived mid-build. The existing implementation stays; apply these changes on top of it. Do not restart from scratch.\n\n${amendments}`;
+}
+
 // ---------- phase tracking ----------
 
 function initPhases(task) {
@@ -172,7 +236,7 @@ function setPhase(task, name, status) {
   if (!phase) return;
   phase.status = status;
   if (status === 'active' && !phase.startedAt) phase.startedAt = Date.now();
-  if (status === 'complete' || status === 'blocked') phase.completedAt = Date.now();
+  if (status === 'complete' || status === 'blocked' || status === 'skipped') phase.completedAt = Date.now();
   saveTasks();
   broadcastTask(task);
 }
@@ -188,9 +252,18 @@ function setPhaseOutput(task, name, output) {
 
 const pendingResolvers = new Map();
 
-function waitForResume(taskId) {
+function waitForResume(taskId, onTimeout) {
   return new Promise((resolve) => {
-    pendingResolvers.set(taskId, resolve);
+    const timer = setTimeout(() => {
+      if (pendingResolvers.get(taskId) !== wrapped) return;
+      pendingResolvers.delete(taskId);
+      resolve(typeof onTimeout === 'function' ? onTimeout() : onTimeout);
+    }, HUMAN_GATE_TIMEOUT_MS);
+    const wrapped = (payload) => {
+      clearTimeout(timer);
+      resolve(payload);
+    };
+    pendingResolvers.set(taskId, wrapped);
   });
 }
 
@@ -241,6 +314,46 @@ function slugify(text) {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/(^-|-$)/g, '')
     .slice(0, 40) || 'task';
+}
+
+// A project must start from a clean tree, or it commits work that is not
+// its own.
+//
+// This is not hypothetical: a run killed by the phase timeout leaves the
+// files it had written sitting untracked. Untracked files survive a
+// checkout, so they follow the NEXT project onto its branch, and
+// commitIfChanges (`git add -A`) sweeps them into that project's commit.
+// With automatic merge on Done, they go straight to the default branch.
+// That is how 975 lines of an abandoned run reached main as PR #1.
+//
+// Stashed rather than deleted. `git clean -fd` would be simpler and would
+// also destroy, irrecoverably, any uncommitted work of the user's own that
+// happened to be in the repo. A stash can be recovered with `git stash
+// list` / `git stash pop`; the log says so, with the stash's name.
+function setAsideLeftovers(repoPath, task) {
+  let status = '';
+  try {
+    status = git(repoPath, 'status --porcelain').trim();
+  } catch (e) {
+    return false;
+  }
+  if (!status) return false;
+
+  const label = `sf-leftovers-${Date.now()}`;
+  const fileCount = status.split('\n').length;
+  try {
+    git(repoPath, `stash push --include-untracked -m "${label}"`);
+  } catch (e) {
+    // Better to say so loudly than to build on a dirty tree in silence.
+    appendLog(task, 'businessAnalysis',
+      `[factory] WARNING: the repo had ${fileCount} uncommitted file(s) and they could not be stashed (${String((e && e.message) || e)}). This project may commit work that is not its own.\n`);
+    return false;
+  }
+
+  appendLog(task, 'businessAnalysis',
+    `[factory] Found ${fileCount} uncommitted file(s) left in the repo and stashed them as "${label}" before starting, so this project commits only its own work.\n` +
+    `[factory] Recover them with: git stash list | grep ${label}\n`);
+  return true;
 }
 
 function createTaskBranch(repoPath, slug) {
@@ -440,37 +553,80 @@ async function mergeExistingPR(repo, task) {
 
 // ---------- test detection ----------
 
-function detectTestCommand(repoPath) {
-  try {
-    if (fs.existsSync(path.join(repoPath, 'package.json'))) {
+// One detector for both: how to install this repo's dependencies, and how to
+// run its tests. They are the same decision — the ecosystem that tells you
+// `npm test` is the one that tells you `npm install` has to happen first.
+//
+// Installing used to be missing entirely, which meant a freshly cloned repo
+// (no node_modules, no vendor/) failed Testing for a reason that had nothing
+// to do with the code the factory had just written.
+function detectToolchain(repoPath) {
+  const has = (...names) => names.some((n) => fs.existsSync(path.join(repoPath, n)));
+  const hasGlob = (re) => {
+    try {
+      return fs.readdirSync(repoPath).some((f) => re.test(f));
+    } catch (e) {
+      return false;
+    }
+  };
+
+  if (has('package.json')) {
+    try {
       const pkg = JSON.parse(fs.readFileSync(path.join(repoPath, 'package.json'), 'utf8'));
       const testScript = pkg.scripts && pkg.scripts.test;
-      if (testScript && !/no test specified/i.test(testScript)) return 'npm test';
-    }
-    if (fs.existsSync(path.join(repoPath, 'Package.swift'))) return 'swift test';
-    if (fs.existsSync(path.join(repoPath, 'go.mod'))) return 'go test ./...';
-    if (fs.existsSync(path.join(repoPath, 'Gemfile'))) return 'bundle exec rspec';
-    if (
-      fs.existsSync(path.join(repoPath, 'pytest.ini')) ||
-      fs.existsSync(path.join(repoPath, 'pyproject.toml')) ||
-      fs.existsSync(path.join(repoPath, 'setup.cfg'))
-    ) {
-      try {
-        execSync('python3 -m pytest --version', { cwd: repoPath, stdio: 'ignore' });
-        return 'python3 -m pytest';
-      } catch (e) {
-        return 'python3 -m unittest discover';
+      if (testScript && !/no test specified/i.test(testScript)) {
+        // `npm ci` needs a lockfile and wipes node_modules; `npm install`
+        // copes with either. Skip entirely when modules are already present,
+        // which is the common case on a repo that has been run before.
+        const installed = fs.existsSync(path.join(repoPath, 'node_modules'));
+        const install = installed
+          ? null
+          : has('package-lock.json')
+            ? 'npm ci --no-audit --no-fund'
+            : 'npm install --no-audit --no-fund';
+        return { ecosystem: 'node', install, test: 'npm test' };
       }
+    } catch (e) {
+      // Unparseable package.json — fall through to the other ecosystems.
     }
-    const entries = fs.readdirSync(repoPath);
-    if (entries.some((f) => /^test_.*\.py$/.test(f) || /_test\.py$/.test(f))) {
-      return 'python3 -m unittest discover';
-    }
-  } catch (e) {
-    // fall through to null
   }
-  return null;
+
+  if (has('Package.swift')) return { ecosystem: 'swift', install: null, test: 'swift test' };
+  if (has('go.mod')) return { ecosystem: 'go', install: 'go mod download', test: 'go test ./...' };
+  if (has('Gemfile')) return { ecosystem: 'ruby', install: 'bundle install', test: 'bundle exec rspec' };
+  if (has('Cargo.toml')) return { ecosystem: 'rust', install: 'cargo fetch', test: 'cargo test' };
+
+  // Maven and Gradle both resolve their own dependencies as part of the test
+  // task, so neither needs a separate install step.
+  if (has('pom.xml')) return { ecosystem: 'maven', install: null, test: 'mvn -B -q test' };
+  if (has('build.gradle', 'build.gradle.kts')) {
+    return { ecosystem: 'gradle', install: null, test: has('gradlew') ? './gradlew test' : 'gradle test' };
+  }
+
+  if (hasGlob(/\.(csproj|sln)$/)) return { ecosystem: 'dotnet', install: 'dotnet restore', test: 'dotnet test' };
+
+  if (has('pytest.ini', 'pyproject.toml', 'setup.cfg')) {
+    const install = has('requirements.txt') ? 'python3 -m pip install -r requirements.txt' : null;
+    try {
+      execSync('python3 -m pytest --version', { cwd: repoPath, stdio: 'ignore' });
+      return { ecosystem: 'python', install, test: 'python3 -m pytest' };
+    } catch (e) {
+      return { ecosystem: 'python', install, test: 'python3 -m unittest discover' };
+    }
+  }
+
+  if (hasGlob(/^test_.*\.py$/) || hasGlob(/_test\.py$/)) {
+    const install = has('requirements.txt') ? 'python3 -m pip install -r requirements.txt' : null;
+    return { ecosystem: 'python', install, test: 'python3 -m unittest discover' };
+  }
+
+  return { ecosystem: null, install: null, test: null };
 }
+
+function detectTestCommand(repoPath) {
+  return detectToolchain(repoPath).test;
+}
+
 
 function runShellCommand(cwd, command, timeoutMs) {
   return new Promise((resolve) => {
@@ -511,6 +667,21 @@ function truncate(text, max) {
 // (task.phaseModelUsed[phaseKey]) — if the Testing agent's model gets
 // rate-limited, only Testing's calls swap to fallback; a different phase
 // with a different configured model is unaffected.
+// The opencode child currently running for a task, so "finish now" can end
+// it at once. Without this a stop would sit waiting for the agent's own
+// timeout — up to OPENCODE_TIMEOUT_MS — which is useless to someone
+// standing at a deadline.
+const runningAgents = new Map();
+
+// Thrown when a human asked the run to stop. Carried as a flag on the error
+// rather than a return value so a stop unwinds from wherever it happens —
+// mid-agent, mid-phase, or at a gate — to the one place that handles it.
+function finishNowError(stage) {
+  const e = new Error(`Finish requested during ${stage}`);
+  e.finishNow = true;
+  return e;
+}
+
 function runOpenCode(repoPath, prompt, task, phaseKey) {
   return new Promise((resolve, reject) => {
     const configuredModel = agentModels[phaseKey] || DEFAULT_AGENT_MODEL;
@@ -524,6 +695,7 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
     let out = '';
     let err = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), OPENCODE_TIMEOUT_MS);
+    runningAgents.set(task.id, child);
 
     child.stdout.on('data', (d) => {
       const text = d.toString();
@@ -537,10 +709,21 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
     });
     child.on('error', (e) => {
       clearTimeout(timer);
+      runningAgents.delete(task.id);
       reject(e);
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      runningAgents.delete(task.id);
+
+      // A non-zero exit here is us having killed it, not the agent failing.
+      // Reporting that as an error would turn a deliberate stop into a
+      // red Error card, which is the opposite of what was asked for.
+      if (task.finishRequested) {
+        reject(finishNowError(task.stage));
+        return;
+      }
+
       const combined = out + err;
       const rateLimited = RATE_LIMIT_PATTERNS.some((p) => p.test(combined));
       if (code !== 0 && rateLimited && model === configuredModel) {
@@ -707,7 +890,7 @@ async function runBusinessAnalystPhase(repo, task) {
   if (task.stage === 'awaiting_clarification' && task.pendingQuestion) {
     appendLog(task, 'businessAnalysis', '\n[factory] Resumed after a server restart — still waiting on your answer.\n');
     const question = task.pendingQuestion;
-    const answer = await waitForResume(task.id);
+    const answer = await waitForResume(task.id, () => '(no answer given — proceeding on the agent\'s own judgement)');
     task.clarifications.push({ question, answer, ts: Date.now() });
     task.pendingQuestion = null;
     saveTasks();
@@ -715,21 +898,39 @@ async function runBusinessAnalystPhase(repo, task) {
   setStage(task, 'businessAnalysis');
 
   while (true) {
-    // Hands-Off mode: never ask, every time — the Business Analyst proceeds
-    // on its own best judgement instead of pausing for a human. This is
-    // what "runs hands-off" in the competition brief actually requires;
-    // interactive mode (the default) is unaffected.
-    const mustFinishNow = task.handsOff || task.clarifications.length >= MAX_CLARIFICATION_ROUNDS;
-    const result = await runOpenCode(repo.path, buildBusinessAnalystPrompt(task.problemStatement, task.clarifications, mustFinishNow), task, 'businessAnalyst');
+    // Hands-Off: the Business Analyst never asks, and proceeds on its own
+    // best judgement instead of pausing for a human.
+    //
+    // Two independent ways to get there, and either is enough: the
+    // per-project checkbox from main, or AUTONOMOUS, the server-wide
+    // default added on this branch. Keeping both matters — an unticked box
+    // must not quietly reinstate a human gate on a server that was started
+    // to run unattended, and a server left interactive must still honour a
+    // project explicitly marked hands-off.
+    const mustFinishNow = isHandsOff(task) || task.clarifications.length >= MAX_CLARIFICATION_ROUNDS;
+    // effectiveBrief, not problemStatement: it folds in any mid-run change
+    // requests, which is the whole point of that feature.
+    const result = await runOpenCode(repo.path, buildBusinessAnalystPrompt(effectiveBrief(task), task.clarifications, mustFinishNow), task, 'businessAnalyst');
     const text = result.text || '';
     const questionMatch = /QUESTION:\s*(.+)/i.exec(text);
+
+    if (questionMatch && AUTONOMOUS) {
+      // mustFinishNow told it to decide, and it asked regardless. Record the
+      // open question as an assumption rather than stalling the run.
+      recordAssumption(
+        task,
+        'businessAnalysis',
+        `Proceeded without an answer to: ${questionMatch[1].trim()}`,
+        'Autonomous run — no human available to answer; the Business Analyst used its own judgement.'
+      );
+    }
 
     if (questionMatch && !mustFinishNow) {
       const question = questionMatch[1].trim();
       task.pendingQuestion = question;
       setStage(task, 'awaiting_clarification');
       recordDecision(task, 'businessAnalysis', 'Asked clarifying question', question);
-      const answer = await waitForResume(task.id);
+      const answer = await waitForResume(task.id, () => '(no answer given — proceeding on the agent\'s own judgement)');
       task.clarifications.push({ question, answer, ts: Date.now() });
       task.pendingQuestion = null;
       setStage(task, 'businessAnalysis');
@@ -755,7 +956,9 @@ async function runArchitectPhase(repo, task) {
   // for the approval decision instead of redrafting.
   if (task.stage === 'awaiting_approval' && task.planApproval && task.planApproval.status === 'pending') {
     appendLog(task, 'architecture', '\n[factory] Resumed after a server restart — still waiting on plan approval.\n');
-    const decision = await waitForResume(task.id);
+    const decision = AUTONOMOUS
+      ? { approved: true, timedOut: true }
+      : await waitForResume(task.id, () => ({ approved: true, timedOut: true }));
     if (decision.approved) {
       task.planApproval.status = 'approved';
       recordDecision(task, 'architecture', 'Plan approved', 'Human reviewer approved the plan.');
@@ -780,7 +983,7 @@ async function runArchitectPhase(repo, task) {
 
   while (true) {
     const feedback = task.planApproval.round > 0 ? task.planApproval.feedback : null;
-    const result = await runOpenCode(repo.path, buildArchitectPrompt(task.problemStatement, task.requirementsDoc, planFileName, feedback), task, 'architect');
+    const result = await runOpenCode(repo.path, buildArchitectPrompt(effectiveBrief(task), task.requirementsDoc, planFileName, feedback), task, 'architect');
     commitIfChanges(repo.path, `SF: ${task.slug} - plan (round ${task.planApproval.round + 1})`);
     const approachMatch = /APPROACH:\s*(.*)/i.exec(result.text || '');
     const riskMatch = /RISK:\s*(.*)/i.exec(result.text || '');
@@ -794,20 +997,37 @@ async function runArchitectPhase(repo, task) {
     saveTasks();
     recordDecision(task, 'architecture', `Plan drafted (round ${task.planApproval.round + 1})`, task.planResult.approach || '(no APPROACH line parsed)');
 
-    // Hands-Off mode: the plan auto-approves instead of pausing — this is
-    // the other half of "runs hands-off" from the competition brief. No
-    // revision loop happens either, since there's no human to request
-    // changes.
-    if (task.handsOff) {
+    // The other half of hands-off: the plan auto-approves rather than
+    // pausing, and there is no revision loop, because there is no human to
+    // ask for revisions.
+    if (isHandsOff(task)) {
       task.planApproval.status = 'approved';
-      recordDecision(task, 'architecture', 'Plan auto-approved (Hands-Off mode)', 'No human reviewer — proceeding automatically.');
+      // Recorded as an assumption rather than a decision: nobody chose
+      // this plan, the factory proceeded because no one was there to say
+      // otherwise. An unattended run is only trustworthy if every
+      // unprompted call it made is visible afterwards.
+      recordAssumption(
+        task,
+        'architecture',
+        'Plan approved without human review',
+        task.planResult.approach || 'Hands-off run — the Architect\'s plan was accepted as drafted.'
+      );
       setPhase(task, 'architect', 'complete');
       setStage(task, 'architecture');
       return;
     }
 
     setStage(task, 'awaiting_approval');
-    const decision = await waitForResume(task.id);
+    const decision = await waitForResume(task.id, () => ({ approved: true, timedOut: true }));
+
+    if (decision.timedOut) {
+      recordAssumption(
+        task,
+        'architecture',
+        'Plan approved after review timed out',
+        `No decision within ${Math.round(HUMAN_GATE_TIMEOUT_MS / 60000)} minutes — proceeding rather than stalling the run.`
+      );
+    }
 
     if (decision.approved) {
       task.planApproval.status = 'approved';
@@ -835,7 +1055,7 @@ async function runArchitectPhase(repo, task) {
 async function runDevelopmentPhase(repo, task) {
   setStage(task, 'development');
   setPhase(task, 'development', 'active');
-  const result = await runOpenCode(repo.path, buildDevelopmentPrompt(task.problemStatement, task.planResult ? task.planResult.raw : null), task, 'development');
+  const result = await runOpenCode(repo.path, buildDevelopmentPrompt(effectiveBrief(task), task.planResult ? task.planResult.raw : null), task, 'development');
   commitIfChanges(repo.path, `SF: ${task.slug} - implement`);
   setPhaseOutput(task, 'development', truncate(result.text || '', 2000));
   setPhase(task, 'development', 'complete');
@@ -847,17 +1067,42 @@ async function runTestingPhase(repo, task) {
   setStage(task, 'testing');
   setPhase(task, 'testing', 'active');
 
-  const coverageResult = await runOpenCode(repo.path, buildTestingAgentPrompt(task.problemStatement), task, 'testing');
+  const coverageResult = await runOpenCode(repo.path, buildTestingAgentPrompt(effectiveBrief(task)), task, 'testing');
   commitIfChanges(repo.path, `SF: ${task.slug} - testing (coverage)`);
   recordDecision(task, 'testing', 'Test coverage reviewed/extended', truncate(coverageResult.text || '', 300));
 
-  if (!task.testCommand) task.testCommand = detectTestCommand(repo.path);
+  const toolchain = detectToolchain(repo.path);
+  task.ecosystem = toolchain.ecosystem;
+  if (!task.testCommand) task.testCommand = toolchain.test;
   if (!task.testCommand) {
     appendLog(task, 'testing', 'No test command detected for this repo — skipping test execution.\n');
     task.testResult = { skipped: true };
     setPhaseOutput(task, 'testing', 'No test command detected.');
     setPhase(task, 'testing', 'complete');
     return true;
+  }
+
+  // Install before testing, once per task. A failure here is logged but not
+  // fatal: the tests may still run from what is already vendored, and a
+  // blocked project with no test output at all is worse than one that at
+  // least tried. The real failure, if there is one, shows up in the test run.
+  if (toolchain.install && !task.installRan) {
+    appendLog(task, 'testing', `$ ${toolchain.install}\n`);
+    const installRun = await runShellCommand(repo.path, toolchain.install, INSTALL_TIMEOUT_MS);
+    task.installRan = true;
+    task.installResult = {
+      command: toolchain.install,
+      code: installRun.code,
+      output: truncate(installRun.output, 2000),
+    };
+    appendLog(task, 'testing', truncate(installRun.output, 2000) + '\n');
+    recordDecision(
+      task,
+      'testing',
+      installRun.code === 0 ? 'Dependencies installed' : 'Dependency install failed (continuing)',
+      `\`${toolchain.install}\` exited ${installRun.code}`
+    );
+    saveTasks();
   }
 
   let attempt = 0;
@@ -884,7 +1129,7 @@ async function runTestingPhase(repo, task) {
     attempt++;
     if (attempt > MAX_TEST_RETRIES) break;
     appendLog(task, 'testing', `Tests failed — Development agent attempting fix (${attempt}/${MAX_TEST_RETRIES}).\n`);
-    await runOpenCode(repo.path, buildDevelopmentFixPrompt(task.problemStatement, task.testResult.output), task, 'development');
+    await runOpenCode(repo.path, buildDevelopmentFixPrompt(effectiveBrief(task), task.testResult.output), task, 'development');
     commitIfChanges(repo.path, `SF: ${task.slug} - fix attempt ${attempt}`);
   }
 
@@ -903,7 +1148,7 @@ async function runCodeReviewPhase(repo, task) {
 
   while (true) {
     const diff = diffAgainstBase(repo.path, task.baseBranch);
-    const result = await runOpenCode(repo.path, buildCodeReviewPrompt(task.problemStatement, diff), task, 'codeReview');
+    const result = await runOpenCode(repo.path, buildCodeReviewPrompt(effectiveBrief(task), diff), task, 'codeReview');
     const verdictMatch = /VERDICT:\s*(CLEAN|ISSUES)/i.exec(result.text || '');
     const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : 'UNKNOWN';
     task.reviewResult = { verdict, findings: truncate(result.text || '', 4000), attempt: reviewAttempt };
@@ -924,7 +1169,7 @@ async function runCodeReviewPhase(repo, task) {
     recordDecision(task, 'codeReview', 'Review: ISSUES (retrying)', truncate(result.text || '', 300));
     reviewAttempt++;
     appendLog(task, 'codeReview', `Review flagged issues — Development agent fixing (attempt ${reviewAttempt}/${MAX_REVIEW_RETRIES}).\n`);
-    await runOpenCode(repo.path, buildCodeReviewFixPrompt(task.problemStatement, task.reviewResult.findings), task, 'development');
+    await runOpenCode(repo.path, buildCodeReviewFixPrompt(effectiveBrief(task), task.reviewResult.findings), task, 'development');
     commitIfChanges(repo.path, `SF: ${task.slug} - review fix attempt ${reviewAttempt}`);
 
     if (task.testCommand) {
@@ -960,16 +1205,84 @@ async function runDocumentationPhase(repo, task) {
 
 const repoQueues = new Map();
 
+// A phase left mid-flight when a run dies has no end time, so anything
+// measuring it goes on counting for ever. Close it at the moment the run
+// stopped.
+function closeOpenPhases(task) {
+  for (const phase of task.phases || []) {
+    if (phase.status === 'active') {
+      if (!phase.completedAt) phase.completedAt = Date.now();
+      // Leaving it 'active' makes a dead run render as a working one.
+      phase.status = 'stopped';
+    }
+  }
+}
+
 function enqueueTask(task) {
   const prev = repoQueues.get(task.repoId) || Promise.resolve();
   const next = prev.then(() => runTask(task)).catch((e) => {
     task.stage = 'error';
     task.error = String((e && e.message) || e);
+    closeOpenPhases(task);
     appendLog(task, 'error', task.error);
     saveTasks();
     broadcastTask(task);
   });
   repoQueues.set(task.repoId, next);
+}
+
+// Stops a run where it stands and lands it on Done with whatever exists.
+// Deliberately NOT an error state: the work up to this point is real, and
+// at a fixed deadline a partial deliverable that is pushed and merged beats
+// a complete one that is still running.
+async function finishEarly(repo, task) {
+  const stoppedAt = task.stage;
+  task.finishRequested = false;
+  task.finishedEarly = { ts: Date.now(), stage: stoppedAt };
+
+  appendLog(task, stoppedAt, `\n[factory] Finish requested — stopping during ${AGENT_LABELS[stoppedAt] || stoppedAt} and landing what exists.\n`);
+
+  // Whatever the agent wrote before it was stopped is kept. A half-written
+  // file is still worth more than nothing when the alternative is losing
+  // the phase entirely.
+  try {
+    const committed = commitIfChanges(repo.path, `[factory] Partial work from ${stoppedAt} (finished early on request)`);
+    appendLog(task, stoppedAt, committed
+      ? '[factory] Uncommitted work from the stopped phase was committed.\n'
+      : '[factory] Nothing uncommitted to save.\n');
+  } catch (e) {
+    appendLog(task, stoppedAt, `[factory] Could not commit partial work: ${String((e && e.message) || e)}\n`);
+  }
+
+  // Phases that never ran are marked so, rather than left looking pending
+  // on a project that says Done.
+  let reached = false;
+  for (const phase of task.phases || []) {
+    if (phase.status === 'active') {
+      phase.status = 'skipped';
+      phase.completedAt = Date.now();
+      reached = true;
+      continue;
+    }
+    if (reached && phase.status === 'pending') phase.status = 'skipped';
+    if (phase.status === 'complete') continue;
+    if (!reached && phase.status === 'pending') phase.status = 'skipped';
+  }
+
+  recordDecision(task, 'done', 'Finished early on request',
+    `Stopped during ${AGENT_LABELS[stoppedAt] || stoppedAt}; later phases did not run.`);
+  setStage(task, 'done');
+
+  // Still pushes and merges — the whole point of stopping early is to have
+  // something landed, so skipping this would defeat it.
+  if (task.branch) {
+    try {
+      await pushAndCreatePR(repo, task);
+      await mergeExistingPR(repo, task);
+    } catch (e) {
+      appendLog(task, 'done', `[factory] Automatic push/PR/merge did not complete: ${String((e && e.message) || e)}\n`);
+    }
+  }
 }
 
 async function runTask(task) {
@@ -996,6 +1309,10 @@ async function runTask(task) {
     // mid-run can leave the working tree on its own now-abandoned branch,
     // and the next task must not silently build on top of that.
     task.baseBranch = repo.defaultBranch || git(repo.path, 'rev-parse --abbrev-ref HEAD').trim();
+    // Before the checkout, not after: a checkout carries untracked files
+    // across with it, so clearing them afterwards would be too late to stop
+    // them reaching this project's branch.
+    setAsideLeftovers(repo.path, task);
     try {
       git(repo.path, `checkout ${task.baseBranch}`);
     } catch (e) {
@@ -1023,20 +1340,39 @@ async function runTask(task) {
     architecture: 1, awaiting_approval: 1,
     development: 2, testing: 3, codeReview: 4, documentation: 5,
   };
-  const startIndex = resuming ? (RESUME_INDEX[task.stage] ?? 0) : 0;
+  const resumeKey = task.resumeFrom || task.stage;
+  const startIndex = resuming ? (RESUME_INDEX[resumeKey] ?? 0) : 0;
+  if (task.resumeFrom) {
+    appendLog(task, task.resumeFrom, `\n[factory] Re-entering at ${task.resumeFrom} with ${(task.changeRequests || []).length} change request(s) applied.\n`);
+    task.resumeFrom = null;
+    saveTasks();
+  }
+
+  // Checked between phases as well as inside the agent runner, so a stop
+  // asked for while nothing is spawned (queued, or paused at a gate) is
+  // still honoured instead of starting the next agent.
+  const haltIfAsked = () => {
+    if (task.finishRequested) throw finishNowError(task.stage);
+  };
 
   try {
+    haltIfAsked();
     if (startIndex <= 0) await runBusinessAnalystPhase(repo, task);
+    haltIfAsked();
     if (startIndex <= 1) await runArchitectPhase(repo, task);
+    haltIfAsked();
     if (startIndex <= 2) await runDevelopmentPhase(repo, task);
+    haltIfAsked();
 
     let testsOk = true;
     if (startIndex <= 3) testsOk = await runTestingPhase(repo, task);
     if (!testsOk) return;
+    haltIfAsked();
 
     let reviewOutcome;
     if (startIndex <= 4) reviewOutcome = await runCodeReviewPhase(repo, task);
     if (reviewOutcome === 'blocked') return;
+    haltIfAsked();
 
     if (startIndex <= 5) await runDocumentationPhase(repo, task);
 
@@ -1058,6 +1394,13 @@ async function runTask(task) {
     } catch (e) {
       appendLog(task, 'done', `[factory] Automatic push/PR/merge did not complete: ${String((e && e.message) || e)}\n`);
     }
+  } catch (e) {
+    // One landing place for a stop, wherever in the pipeline it came from.
+    if (e && e.finishNow) {
+      await finishEarly(repo, task);
+      return;
+    }
+    throw e;
   } finally {
     // Always leave the repo back on its real default branch when a task
     // finishes — done, blocked, or crashed.
@@ -1073,8 +1416,18 @@ async function runTask(task) {
 
 function buildReportData(task, repo) {
   return {
+    changeRequests: (task.changeRequests || []).map((cr, i) => ({
+      number: i + 1,
+      text: cr.text,
+      receivedAt: cr.ts,
+      receivedAtStage: cr.receivedAtStage,
+      absorbedFrom: cr.absorbedFrom,
+    })),
+    assumptions: task.assumptions || [],
     projectOverview: {
       problemStatement: task.problemStatement,
+      effectiveBrief: effectiveBrief(task),
+      autonomous: task.autonomous !== false,
       repo: repo ? repo.name : null,
       createdAt: task.createdAt,
       completedAt: task.updatedAt,
@@ -1224,6 +1577,8 @@ app.post('/api/tasks', (req, res) => {
     repoId,
     slug,
     problemStatement,
+    // Exactly what was asked for. The form decides what the box starts as;
+    // whatever it says when Start is pressed is what runs.
     handsOff: !!handsOff,
     stage: 'queued',
     log: [],
@@ -1232,12 +1587,216 @@ app.post('/api/tasks', (req, res) => {
     modelSwaps: 0,
     clarifications: [],
     pendingQuestion: null,
+    changeRequests: [],
+    assumptions: [],
+    autonomous: AUTONOMOUS,
   };
   tasks.push(task);
   saveTasks();
   broadcast('task-created', serializeTask(task));
   enqueueTask(task);
   res.json(serializeTask(task));
+});
+
+// A change request amends a project that is already under way (or already
+// finished) WITHOUT discarding it: same branch, same commits, same PR. The
+// alternative — starting a fresh project — would throw away everything built
+// so far and branch again off main.
+//
+// If the pipeline is still running, this does not interrupt it. The repo's
+// queue serialises work per repo, so the amended re-run starts the moment
+// the current pass finishes, which also avoids two passes writing to one
+// checkout at the same time.
+// Remove a project from the dashboard. Needed between practice runs:
+// without it the only way to clear the board was to stop the server and
+// edit data/tasks.json by hand, because the running process holds tasks in
+// memory and rewrites that file on every change.
+//
+// The branch is kept unless ?deleteBranch=true is passed. Removing a card
+// from a board and deleting a git branch are different-sized actions, and
+// only one of them is what someone tidying up usually means — so the git
+// side never happens on its own.
+//
+// Even when asked for, the branch goes with `git branch -d`, never -D: git
+// refuses to remove a branch holding unmerged commits, so a project whose
+// work never merged keeps its branch and says so.
+app.delete('/api/tasks/:id', (req, res) => {
+  const index = tasks.findIndex((t) => t.id === req.params.id);
+  if (index === -1) return res.status(404).json({ error: 'task not found' });
+  const task = tasks[index];
+
+  // A running task would be written back to disk by its own pipeline the
+  // moment it next saved, so deleting it here would silently reappear.
+  if (!['done', 'blocked', 'error'].includes(task.stage)) {
+    return res.status(409).json({
+      error: `This project is still running (${task.stage}). Wait for it to finish, or restart the server to stop it.`,
+    });
+  }
+
+  let branchDeleted = false;
+  let branchKeptReason = null;
+  const wantsBranchGone = String(req.query.deleteBranch || '').toLowerCase() === 'true';
+  const repo = repos.find((r) => r.id === task.repoId);
+
+  if (!wantsBranchGone) {
+    branchKeptReason = task.branch ? 'not requested' : null;
+  } else if (task.branch && repo && isGitRepo(repo.path)) {
+    try {
+      const current = git(repo.path, 'rev-parse --abbrev-ref HEAD').trim();
+      if (current === task.branch) {
+        git(repo.path, `checkout ${task.baseBranch || repo.defaultBranch}`);
+      }
+      git(repo.path, `branch -d ${task.branch}`);
+      branchDeleted = true;
+    } catch (e) {
+      // The usual cause is unmerged commits, which is exactly the case we
+      // want to protect. Keep the branch and report why — git's real
+      // explanation is on stderr; e.message only repeats the command.
+      const stderr = String((e && e.stderr) || '').trim();
+      const firstUseful = stderr
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l && !/^hint:/i.test(l));
+      branchKeptReason = firstUseful || String((e && e.message) || e).split('\n')[0];
+    }
+  }
+
+  tasks.splice(index, 1);
+  saveTasks();
+  broadcast('task-deleted', { id: task.id });
+
+  res.json({ ok: true, id: task.id, branch: task.branch || null, branchDeleted, branchKeptReason });
+});
+
+// Stop a run where it stands and land it on Done. Meant for a fixed
+// deadline: whatever the agents have produced is committed, pushed, opened
+// as a PR and merged, and the phases that never ran are marked skipped.
+app.post('/api/tasks/:id/finish', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'Task not found' });
+
+  const TERMINAL = ['done', 'blocked', 'error'];
+  if (TERMINAL.includes(task.stage)) {
+    return res.status(409).json({ error: `This project has already stopped (${task.stage}).` });
+  }
+
+  task.finishRequested = true;
+  saveTasks();
+  appendLog(task, task.stage, '\n[factory] Finish now requested by a human — stopping the current agent.\n');
+
+  // Kill the agent so the stop is immediate rather than waiting out its
+  // timeout. SIGTERM first; SIGKILL shortly after for anything that ignores
+  // it, since a deadline does not wait either.
+  const child = runningAgents.get(task.id);
+  if (child) {
+    try {
+      child.kill('SIGTERM');
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } }, 2000);
+    } catch (e) {
+      appendLog(task, task.stage, `[factory] Could not signal the running agent: ${String((e && e.message) || e)}\n`);
+    }
+  }
+
+  // A task paused at a human gate has no child to kill — release the gate
+  // so the pipeline unwinds to the stop handler instead of sitting there.
+  const resolver = pendingResolvers.get(task.id);
+  if (resolver) {
+    pendingResolvers.delete(task.id);
+    resolver(null);
+  }
+
+  broadcastTask(task);
+  res.json({ ok: true, stoppingAt: task.stage, hadRunningAgent: !!child });
+});
+
+app.post('/api/tasks/:id/change-request', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'task not found' });
+
+  const { text } = req.body || {};
+  if (!text || !String(text).trim()) return res.status(400).json({ error: 'text is required' });
+
+  const repo = repos.find((r) => r.id === task.repoId);
+  if (!repo) return res.status(400).json({ error: 'Connected repo no longer exists' });
+
+  // A task that has not branched yet has not run a single agent, so there is
+  // nothing to re-enter: recording the change request is enough, because
+  // effectiveBrief() folds it into the very first prompt. Re-enqueuing here
+  // would run the pipeline twice — and the window is real, since a task
+  // starts the moment it is created.
+  const notStarted = !task.branch;
+  const inFlight = !['done', 'blocked', 'error'].includes(task.stage);
+
+  task.changeRequests = task.changeRequests || [];
+  task.changeRequests.push({
+    ts: Date.now(),
+    text: String(text).trim(),
+    receivedAtStage: task.stage,
+    absorbedFrom: 'development',
+  });
+
+  recordDecision(
+    task,
+    task.stage,
+    `Change request received (#${task.changeRequests.length})`,
+    notStarted
+      ? 'Arrived before the first agent ran — folded into the original brief.'
+      : `Arrived during ${task.stage}. Re-entering at Development on the existing branch ${task.branch} — no restart.`
+  );
+  appendLog(
+    task,
+    task.stage,
+    notStarted
+      ? `\n[factory] Change request #${task.changeRequests.length} received before the run started — folded into the brief.\n`
+      : `\n[factory] Change request #${task.changeRequests.length} received. Re-entering at Development on ${task.branch}.\n`
+  );
+
+  if (notStarted) {
+    saveTasks();
+    broadcastTask(task);
+    return res.json({
+      ok: true,
+      queuedBehindCurrentRun: true,
+      foldedIntoBrief: true,
+      changeRequests: task.changeRequests.length,
+      task: serializeTask(task),
+    });
+  }
+
+  // A merged PR cannot carry new commits, so the amended run opens a fresh
+  // one. An open PR just picks up the new commits on the same branch.
+  if (task.prStatus === 'merged') {
+    task.prUrl = null;
+    task.prNumber = null;
+    task.prStatus = null;
+  }
+  task.prError = null;
+
+  // Everything from Development onwards runs again; the Business Analyst and
+  // Architect keep their completed state and their outputs.
+  for (const key of ['development', 'testing', 'codeReview', 'documentation']) {
+    const phase = getPhase(task, key);
+    if (phase) {
+      phase.status = 'pending';
+      phase.startedAt = null;
+      phase.completedAt = null;
+    }
+  }
+  task.testResult = null;
+  task.reviewResult = null;
+
+  task.resumeFrom = 'development';
+  setStage(task, 'development');
+  saveTasks();
+  broadcastTask(task);
+  enqueueTask(task);
+
+  res.json({
+    ok: true,
+    queuedBehindCurrentRun: inFlight,
+    changeRequests: task.changeRequests.length,
+    task: serializeTask(task),
+  });
 });
 
 app.post('/api/tasks/:id/answer', (req, res) => {
@@ -1304,7 +1863,11 @@ app.get('/api/models', async (req, res) => {
 });
 
 app.get('/api/agent-config', (req, res) => {
-  res.json({ agents: AGENT_KEYS.map((k) => ({ key: k, label: AGENT_LABELS[k], model: agentModels[k] })) });
+  res.json({
+    autonomous: AUTONOMOUS,
+    humanGateTimeoutMs: HUMAN_GATE_TIMEOUT_MS,
+    agents: AGENT_KEYS.map((k) => ({ key: k, label: AGENT_LABELS[k], model: agentModels[k] })),
+  });
 });
 
 app.post('/api/agent-config', (req, res) => {

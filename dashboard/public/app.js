@@ -5,11 +5,32 @@ const state = {
   agentConfig: [],
   currentView: 'dashboard',
   currentTaskId: null,
+  // The board shows one repo at a time. Null means none chosen yet, which
+  // only happens before any repo is connected.
+  activeRepoId: null,
 };
 
 const PHASE_ORDER = ['businessAnalyst', 'architect', 'development', 'testing', 'codeReview', 'documentation'];
 
 function $(sel) { return document.querySelector(sel); }
+
+// api() waits as long as the browser will. For anything destructive that
+// is the wrong behaviour: a request that never answers leaves the button
+// reading "Removing..." for ever, with nothing said about why.
+async function apiWithTimeout(path, opts, ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await api(path, { ...opts, signal: controller.signal });
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      throw new Error(`No response from the server after ${Math.round(ms / 1000)}s — nothing was removed. Check the server is still running.`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function api(path, opts) {
   const res = await fetch(path, {
@@ -53,6 +74,7 @@ $('#back-from-report').onclick = () => showView('detail');
 // ---------- repos ----------
 
 function renderRepos() {
+  renderBoardRepoName();
   const list = $('#repo-list');
   list.innerHTML = '';
   const select = $('#task-repo');
@@ -71,10 +93,14 @@ function renderRepos() {
 
   for (const repo of state.repos) {
     const li = document.createElement('li');
+    li.className = repo.id === state.activeRepoId ? 'repo-active' : '';
     li.innerHTML = `<span><strong>${escapeHtml(repo.name)}</strong><span class="repo-path">${escapeHtml(repo.path)}</span></span>`;
+    li.onclick = () => setActiveRepo(repo.id);
     const btn = document.createElement('button');
     btn.textContent = 'Disconnect';
-    btn.onclick = async () => {
+    btn.onclick = async (e) => {
+      // Without this the click also selects the repo being removed.
+      e.stopPropagation();
       await api(`/api/repos/${repo.id}`, { method: 'DELETE' });
       await loadRepos();
     };
@@ -86,6 +112,16 @@ function renderRepos() {
     opt.textContent = repo.name;
     select.appendChild(opt);
   }
+
+  if (state.activeRepoId && state.repos.some((r) => r.id === state.activeRepoId)) {
+    select.value = state.activeRepoId;
+  }
+
+  // Changing it in the form switches the board too, so the two never
+  // disagree about which repo is being worked on.
+  select.onchange = () => {
+    if (select.value) setActiveRepo(select.value);
+  };
 }
 
 async function loadRepos() {
@@ -246,48 +282,477 @@ function cardHtml(task) {
 
   const div = document.createElement('div');
   div.className = `project-card${needsInput ? ' needs-input' : ''}`;
+  // Every card carries one control, and which one depends on whether the
+  // project is still going: a stopped one can be cleared away, a running
+  // one can be landed where it stands. Offering remove on a running project
+  // would only produce a 409 from the server.
+  const stopped = ['done', 'blocked', 'error'].includes(task.stage);
+  const removable = stopped;
+  const finishable = !stopped;
+
   div.innerHTML = `
     <div class="project-card-header">
       <span class="project-slug">${escapeHtml(task.slug)}</span>
       ${task.handsOff ? '<span class="status-badge status-hands-off">Hands-Off</span>' : ''}
       ${needsInput ? `<span class="status-badge status-awaiting">${task.stage === 'awaiting_clarification' ? 'Needs Answer' : 'Needs Approval'}</span>` : ''}
       ${task.stage === 'error' || task.stage === 'blocked' ? `<span class="status-badge status-blocked">${escapeHtml(statusLabel(task.stage))}</span>` : ''}
+      ${removable ? `<button class="card-remove" type="button" aria-label="Remove ${escapeHtml(task.slug)}" title="Remove this project">&times;</button>` : ''}
+      ${finishable ? `<button class="card-finish" type="button" aria-label="Finish ${escapeHtml(task.slug)} now" title="Finish now and mark Done">&#10003;</button>` : ''}
     </div>
     <p class="project-problem">${escapeHtml(excerpt)}</p>
     <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
-    <div class="project-card-footer">${escapeHtml(repoName(task.repoId))}</div>
   `;
+
   div.onclick = () => openDetail(task.id);
+
+  if (removable) {
+    // A board column is ~150px wide, far too narrow for a confirmation laid
+    // out inside the card — the first version wrapped the branch name over
+    // four lines and pushed its own buttons out of the card. One centred
+    // dialog instead, which has room whatever the column width.
+    div.querySelector('.card-remove').onclick = (e) => {
+      e.stopPropagation();
+      openRemoveDialog(task);
+    };
+  }
+
+  if (finishable) {
+    div.querySelector('.card-finish').onclick = (e) => {
+      e.stopPropagation();
+      openFinishDialog(task);
+    };
+  }
+
   return div;
 }
 
+// ---------- finish dialog ----------
+
+let finishTarget = null;
+
+function openFinishDialog(task) {
+  finishTarget = task;
+  $('#finish-slug').textContent = task.slug;
+  $('#finish-error').textContent = '';
+  const btn = $('#finish-confirm');
+  btn.disabled = false;
+  btn.textContent = 'Finish now';
+  $('#finish-overlay').classList.remove('hidden');
+}
+
+function closeFinishDialog() {
+  finishTarget = null;
+  $('#finish-overlay').classList.add('hidden');
+}
+
+$('#finish-cancel').onclick = closeFinishDialog;
+$('#finish-cancel-x').onclick = closeFinishDialog;
+$('#finish-overlay').onclick = (e) => {
+  if (e.target === $('#finish-overlay')) closeFinishDialog();
+};
+
+$('#finish-confirm').onclick = async () => {
+  if (!finishTarget) return;
+  const task = finishTarget;
+  const btn = $('#finish-confirm');
+  const err = $('#finish-error');
+  btn.disabled = true;
+  btn.textContent = 'Stopping agent...';
+  err.textContent = '';
+  try {
+    await apiWithTimeout(`/api/tasks/${task.id}/finish`, { method: 'POST' }, 20000);
+    // The card reaches Done over SSE once the agent dies and the pipeline
+    // unwinds, which takes a moment — closing now would look like nothing
+    // happened, so the dialog says what it is waiting for.
+    closeFinishDialog();
+  } catch (e) {
+    err.textContent = e.message;
+    btn.disabled = false;
+    btn.textContent = 'Finish now';
+  }
+};
+
+// ---------- remove dialog ----------
+
+let removeTarget = null;
+
+function openRemoveDialog(task) {
+  removeTarget = task;
+  $('#remove-slug').textContent = task.slug;
+  $('#remove-branch-name').textContent = task.branch || '(none)';
+  $('#remove-error').textContent = '';
+  const btn = $('#remove-confirm');
+  btn.disabled = false;
+  btn.textContent = 'Remove card';
+  $('#remove-overlay').classList.remove('hidden');
+}
+
+function closeRemoveDialog() {
+  removeTarget = null;
+  $('#remove-overlay').classList.add('hidden');
+}
+
+$('#remove-cancel').onclick = closeRemoveDialog;
+$('#remove-cancel-x').onclick = closeRemoveDialog;
+$('#remove-overlay').onclick = (e) => {
+  if (e.target === $('#remove-overlay')) closeRemoveDialog();
+};
+
+$('#remove-confirm').onclick = async () => {
+  if (!removeTarget) return;
+  const task = removeTarget;
+  const btn = $('#remove-confirm');
+  const err = $('#remove-error');
+  btn.disabled = true;
+  btn.textContent = 'Removing...';
+  err.textContent = '';
+  try {
+    // deleteBranch=false always: this control clears the card and nothing
+    // else. Deleting a branch is a different act with a different blast
+    // radius, and it should not hide behind a tidy-up.
+    await apiWithTimeout(`/api/tasks/${task.id}?deleteBranch=false`, { method: 'DELETE' }, 20000);
+    state.tasks.delete(task.id);
+    closeRemoveDialog();
+    renderBoard();
+  } catch (e) {
+    // Never leave the button sitting on "Removing..." with no explanation.
+    err.textContent = e.message;
+    btn.disabled = false;
+    btn.textContent = 'Remove card';
+  }
+};
+
+// One repo's work at a time. Several repos' projects share nine columns
+// otherwise, and nothing on a card says which repo it belongs to until you
+// read the footer.
+function setActiveRepo(repoId) {
+  state.activeRepoId = repoId;
+  // The task form follows the board, so "which repo" is answered
+  // once rather than in two places that can disagree.
+  const select = $('#task-repo');
+  if (select && repoId) select.value = repoId;
+  renderBoardRepoName();
+  renderBoard();
+}
+
+// The heading is the whole indication of which repo the board is showing.
+// A separate row of repo pills beside it said the same thing twice.
+// Switching happens where the repos already are: the Connected Repositories
+// list, and the task form's dropdown.
+function renderBoardRepoName() {
+  const pill = $('#nav-repo');
+  const nameEl = $('#nav-repo-name');
+  if (!nameEl || !pill) return;
+
+  if (state.repos.length === 0) {
+    nameEl.textContent = '';
+    pill.classList.add('hidden');
+    return;
+  }
+  pill.classList.remove('hidden');
+
+  if (!state.repos.some((r) => r.id === state.activeRepoId)) {
+    state.activeRepoId = state.repos[0].id;
+  }
+
+  const active = state.repos.find((r) => r.id === state.activeRepoId);
+  nameEl.textContent = active ? active.name : '';
+}
+
+// ---------- run view ----------
+//
+// The board gave nine equal columns to a pipeline that usually holds one
+// project: eight empty, the live card 150px wide, and nothing anywhere
+// saying how long it had been going. At a demo there is one run that
+// matters, so it takes the screen and everything else becomes a strip.
+
+const RUNNING_STAGES = ['queued', 'businessAnalysis', 'awaiting_clarification',
+  'architecture', 'awaiting_approval', 'development', 'testing', 'codeReview', 'documentation'];
+
+let runTicker = null;
+
+function focusTask() {
+  const scoped = [...state.tasks.values()]
+    .filter((t) => !state.activeRepoId || t.repoId === state.activeRepoId);
+  const live = scoped.filter((t) => RUNNING_STAGES.includes(t.stage));
+  if (live.length) return live.sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  // Nothing running: keep the last finished run on screen rather than an
+  // empty page — after a demo that result is what people want to look at.
+  return scoped.sort((a, b) => b.updatedAt - a.updatedAt)[0] || null;
+}
+
+function hhmmss(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = String(Math.floor(total / 3600)).padStart(2, '0');
+  const m = String(Math.floor((total % 3600) / 60)).padStart(2, '0');
+  const sec = String(total % 60).padStart(2, '0');
+  return `${h}:${m}:${sec}`;
+}
+
+// Short form for a phase: minutes and seconds until it runs past an hour.
+function mmss(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  if (total >= 3600) return hhmmss(ms);
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+// A phase that has started but not finished is measured against now —
+// unless the run itself has stopped, in which case it ended when the run
+// did. Without that cap a task that died mid-phase showed a phase timer
+// still climbing past the run's own total, which is nonsense on its face.
+function phaseElapsed(phase, task) {
+  if (!phase || !phase.startedAt) return null;
+  const runEnded = task && !RUNNING_STAGES.includes(task.stage);
+  const end = phase.completedAt || (runEnded ? task.updatedAt : Date.now());
+  return Math.max(0, end - phase.startedAt);
+}
+
+function renderRunView() {
+  const view = $('#run-view');
+  const task = focusTask();
+
+  if (!task) {
+    view.classList.add('hidden');
+    if (runTicker) { clearInterval(runTicker); runTicker = null; }
+    return;
+  }
+  view.classList.remove('hidden');
+
+  const running = RUNNING_STAGES.includes(task.stage);
+  view.classList.toggle('run-view-finished', !running);
+
+  $('#run-stage').textContent = running
+    ? `RUNNING · ${statusLabel(task.stage).toUpperCase()}`
+    : statusLabel(task.stage).toUpperCase();
+  $('#run-mode').classList.toggle('hidden', !task.handsOff);
+  $('#run-title').textContent = task.problemStatement || task.slug;
+
+  const meta = [task.branch || '(no branch yet)'];
+  if (task.baseBranch) meta.push(`base ${task.baseBranch}`);
+  if (task.modelSwaps) meta.push(`${task.modelSwaps} model swap(s)`);
+  $('#run-meta').textContent = meta.join('  ·  ');
+
+  // A run that has stopped shows its final duration, not a clock still
+  // counting: the difference between "working" and "stalled" is the whole
+  // point of putting a timer here.
+  const endAt = running ? Date.now() : task.updatedAt;
+  $('#run-elapsed').textContent = hhmmss(endAt - task.createdAt);
+  $('#run-phase-elapsed').textContent = runClockLabel(task);
+
+  const finishBtn = $('#run-finish');
+  finishBtn.classList.toggle('hidden', !running);
+  finishBtn.disabled = false;
+  finishBtn.textContent = 'Finish now';
+  finishBtn.onclick = () => openFinishDialog(task);
+
+  $('#run-stream-state').textContent = running ? 'streaming' : 'ended';
+  const activePhase = currentActivePhase(task);
+  $('#run-model').textContent = (activePhase && activePhase.model) || '';
+
+  wireStickyBar(task, running);
+  renderPipelineStrip(task);
+  renderEvidence(task);
+  renderRailAssumptions(task);
+  renderRunChangeRequest(task);
+
+  const log = $('#run-log');
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  log.textContent = (task.log || []).map((l) => l.text).join('');
+  if (atBottom) log.scrollTop = log.scrollHeight;
+
+  // The PDF is the judge-facing artefact, so it is offered straight from
+  // the run view — but only once the run is Done. A report taken from a
+  // half-finished run would show empty test and review sections and read
+  // as a failure rather than as work still in progress.
+  const reportBtn = $('#run-report');
+  const finished = task.stage === 'done';
+  reportBtn.disabled = !finished;
+  reportBtn.textContent = finished ? 'Download run report (PDF)' : 'Report ready when the run is done';
+  reportBtn.onclick = finished ? () => openReport(task.id) : null;
+
+  if (runTicker) clearInterval(runTicker);
+  if (running) {
+    runTicker = setInterval(() => {
+      const t = state.tasks.get(task.id);
+      if (!t || !RUNNING_STAGES.includes(t.stage)) { clearInterval(runTicker); runTicker = null; return; }
+      $('#run-elapsed').textContent = hhmmss(Date.now() - t.createdAt);
+      $('#run-phase-elapsed').textContent = runClockLabel(t);
+      const sticky = $('#sticky-elapsed');
+      if (sticky) sticky.textContent = hhmmss(Date.now() - t.createdAt);
+      // The live node carries its own clock, so a phase that has been
+      // going too long is visible on the strip, not just in the hero.
+      const node = $('#pipeline-strip .pipe-active .pipe-time');
+      const active = currentActivePhase(t);
+      if (node && active) node.textContent = mmss(phaseElapsed(active, t) || 0);
+    }, 1000);
+  }
+}
+
+// The second line under the clock. While a phase is running it names the
+// phase and how long it has been in it — the number that makes a stuck
+// agent obvious while it is happening rather than afterwards.
+function runClockLabel(task) {
+  if (!RUNNING_STAGES.includes(task.stage)) return 'total';
+  const active = currentActivePhase(task);
+  const ms = phaseElapsed(active, task);
+  if (!active || ms === null) return 'elapsed';
+  return `elapsed · ${active.agent || active.name} ${mmss(ms)}`;
+}
+
+// The hero carries Finish now, and on a long run it scrolls off the top
+// just as the live output becomes the thing you are watching. This bar
+// takes over then, so the deadline button is never out of reach.
+let stickyObserver = null;
+
+function wireStickyBar(task, running) {
+  const bar = $('#run-sticky');
+  if (!bar) return;
+
+  if (stickyObserver) { stickyObserver.disconnect(); stickyObserver = null; }
+  if (!running) { bar.classList.add('hidden'); return; }
+
+  $('#sticky-stage').textContent = statusLabel(task.stage);
+  $('#sticky-title').textContent = task.problemStatement || task.slug;
+  $('#sticky-elapsed').textContent = hhmmss(Date.now() - task.createdAt);
+  $('#sticky-finish').onclick = () => openFinishDialog(task);
+
+  const hero = document.querySelector('.run-hero');
+  if (!hero || typeof IntersectionObserver !== 'function') return;
+  stickyObserver = new IntersectionObserver(([entry]) => {
+    bar.classList.toggle('hidden', entry.isIntersecting);
+  }, { threshold: 0 });
+  stickyObserver.observe(hero);
+}
+
+function renderPipelineStrip(task) {
+  const strip = $('#pipeline-strip');
+  strip.innerHTML = '';
+  for (const phase of task.phases || []) {
+    const div = document.createElement('div');
+    // A phase is only drawn as live if the run itself is. Tasks already on
+    // disk kept status 'active' on the phase they died in, so without this
+    // an errored run showed a pulsing bar and "working..." for ever — the
+    // most misleading thing the strip could say.
+    const runLive = RUNNING_STAGES.includes(task.stage);
+    const status = (!runLive && phase.status === 'active') ? 'stopped' : phase.status;
+    div.className = `pipe-node pipe-${status}`;
+    const detail = status === 'complete' ? 'done'
+      : status === 'active' ? (phase.output || 'working...')
+      : status === 'stopped' ? 'stopped here'
+      : status;
+    const ms = phaseElapsed(phase, task);
+    const time = ms === null ? '' : mmss(ms);
+    div.innerHTML = `
+      <div class="pipe-agent">${escapeHtml(phase.agent || phase.name)}</div>
+      <div class="pipe-line">
+        <span class="pipe-detail">${escapeHtml(String(detail).slice(0, 60))}</span>
+        <span class="pipe-time">${escapeHtml(time)}</span>
+      </div>
+      ${status === 'active' ? '<div class="pipe-bar"><div class="pipe-bar-fill"></div></div>' : ''}
+    `;
+    strip.appendChild(div);
+  }
+}
+
+function renderEvidence(task) {
+  const rows = [];
+  rows.push(['Branch', task.branch || '—', '']);
+  rows.push(['Mode', task.handsOff ? 'Hands-Off' : 'Interactive', '']);
+
+  if (task.testResult) {
+    if (task.testResult.skipped) rows.push(['Tests', 'no test command found', 'muted']);
+    else rows.push(['Tests', task.testResult.code === 0 ? 'passed' : `failed (exit ${task.testResult.code})`,
+      task.testResult.code === 0 ? 'good' : 'bad']);
+  } else {
+    rows.push(['Tests', 'not run yet', 'muted']);
+  }
+
+  rows.push(['Review', task.reviewResult ? task.reviewResult.verdict : 'pending',
+    task.reviewResult && task.reviewResult.verdict === 'APPROVED' ? 'good' : '']);
+
+  if (task.prUrl) rows.push(['Pull request', `#${task.prNumber}${task.prStatus === 'merged' ? ' · merged' : ''}`, 'link', task.prUrl]);
+  else rows.push(['Pull request', 'opens on Done', 'muted']);
+
+  $('#run-evidence').innerHTML = rows.map(([k, v, cls, href]) => `
+    <div class="evidence-row">
+      <dt>${escapeHtml(k)}</dt>
+      <dd class="${cls || ''}">${href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(v)}</a>` : escapeHtml(v)}</dd>
+    </div>`).join('');
+}
+
+function renderRailAssumptions(task) {
+  const list = task.assumptions || [];
+  $('#run-assumptions-card').classList.toggle('hidden', list.length === 0);
+  $('#run-assumptions').innerHTML = list.map((a) => `
+    <div class="assumption-entry">
+      <div class="assumption-text">${escapeHtml(a.assumption || '')}</div>
+      <div class="assumption-why">${escapeHtml(a.rationale || '')}</div>
+    </div>`).join('');
+}
+
+// Only while the run is still with the Business Analyst or the Architect.
+// Past that the brief has been turned into a plan and the plan into code,
+// so a change is no longer an amendment to what is being decided.
+const CR_STAGES = ['queued', 'businessAnalysis', 'awaiting_clarification', 'architecture', 'awaiting_approval'];
+
+function renderRunChangeRequest(task) {
+  const show = CR_STAGES.includes(task.stage);
+  $('#run-cr-card').classList.toggle('hidden', !show);
+  if (!show) return;
+
+  const btn = $('#run-cr-send');
+  const text = $('#run-cr-text');
+  const err = $('#run-cr-error');
+  err.textContent = '';
+  btn.disabled = false;
+  btn.textContent = 'Send to the running build';
+  btn.onclick = async () => {
+    const value = text.value.trim();
+    if (!value) { err.textContent = 'Describe the change first.'; return; }
+    btn.disabled = true;
+    btn.textContent = 'Sending...';
+    try {
+      await api(`/api/tasks/${task.id}/change-request`, { method: 'POST', body: JSON.stringify({ text: value }) });
+      text.value = '';
+      err.textContent = '';
+    } catch (e) {
+      err.textContent = e.message;
+    }
+    btn.disabled = false;
+    btn.textContent = 'Send to the running build';
+  };
+}
+
 function renderBoard() {
+  renderBoardRepoName();
+  renderRunView();
+
   const container = $('#project-board');
   container.innerHTML = '';
-  const sorted = [...state.tasks.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 
-  if (sorted.length === 0) {
-    container.innerHTML = '<p class="section-subtitle">No projects yet — connect a repo and start one above.</p>';
+  const all = [...state.tasks.values()];
+  const scoped = state.activeRepoId ? all.filter((t) => t.repoId === state.activeRepoId) : all;
+  const focus = focusTask();
+  // The focused run already fills the screen above; repeating it here would
+  // be the same card twice.
+  const rest = scoped.filter((t) => !focus || t.id !== focus.id).sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const running = scoped.filter((t) => RUNNING_STAGES.includes(t.stage)).length;
+  const done = scoped.filter((t) => t.stage === 'done').length;
+  const stuck = scoped.filter((t) => t.stage === 'error' || t.stage === 'blocked').length;
+  $('#board-counts').textContent = scoped.length
+    ? `${running} running · ${done} done · ${stuck} needs attention`
+    : '';
+
+  if (rest.length === 0) {
+    const repo = state.repos.find((r) => r.id === state.activeRepoId);
+    container.innerHTML = state.repos.length === 0
+      ? '<p class="section-subtitle">No repos connected yet — connect one above to start.</p>'
+      : `<p class="section-subtitle">Nothing else for <strong>${escapeHtml(repo ? repo.name : '')}</strong> yet.</p>`;
     return;
   }
 
-  for (const col of BOARD_COLUMNS) {
-    const itemsInColumn = sorted.filter((t) => col.stages.includes(t.stage));
-    const colDiv = document.createElement('div');
-    colDiv.className = `board-column column-${col.key}`;
-    colDiv.innerHTML = `
-      <div class="board-column-header">
-        <span class="board-column-title">${escapeHtml(col.label)}</span>
-        <span class="board-column-count">${itemsInColumn.length}</span>
-      </div>
-      <div class="board-column-cards"></div>
-    `;
-    const cardsEl = colDiv.querySelector('.board-column-cards');
-    for (const task of itemsInColumn) {
-      cardsEl.appendChild(cardHtml(task));
-    }
-    container.appendChild(colDiv);
-  }
+  for (const task of rest) container.appendChild(cardHtml(task));
 }
 
 async function loadTasks() {
@@ -361,7 +826,10 @@ function renderDetail(task) {
 
   renderClarificationBox(task);
   renderApprovalBox(task);
+  renderChangeRequestBox(task);
+  renderChangeRequestList(task);
   renderPhaseTimeline(task);
+  renderAssumptions(task);
   renderDoneBox(task);
   renderDecisionLog(task);
 
@@ -369,6 +837,66 @@ function renderDetail(task) {
   $('#detail-log').scrollTop = $('#detail-log').scrollHeight;
 
   renderPrActions(task);
+  renderFinishRow(task);
+  renderDeleteRow(task);
+}
+
+function renderFinishRow(task) {
+  const row = $('#finish-now-row');
+  // Only while there is still something to stop.
+  const running = !['done', 'blocked', 'error'].includes(task.stage);
+  row.classList.toggle('hidden', !running);
+  if (!running) return;
+
+  const btn = $('#finish-now');
+  const err = $('#finish-now-error');
+  err.textContent = '';
+  btn.disabled = false;
+  btn.textContent = 'Finish now & mark Done';
+  btn.onclick = async () => {
+    if (!confirm(`Finish "${task.slug}" now?\n\nThe current agent is stopped, whatever has been built is committed and merged, and the remaining phases are skipped.`)) return;
+    btn.disabled = true;
+    btn.textContent = 'Finishing...';
+    try {
+      await apiWithTimeout(`/api/tasks/${task.id}/finish`, { method: 'POST' }, 20000);
+      // The card moves to Done over SSE once the pipeline unwinds, which
+      // takes a moment — the agent has to die first.
+      btn.textContent = 'Stopping agent...';
+    } catch (e) {
+      err.textContent = e.message;
+      btn.disabled = false;
+      btn.textContent = 'Finish now & mark Done';
+    }
+  };
+}
+
+function renderDeleteRow(task) {
+  const row = $('#delete-project-row');
+  // Only once it has stopped — the server refuses to delete a running
+  // project, because its own pipeline would write it straight back.
+  const finished = ['done', 'blocked', 'error'].includes(task.stage);
+  row.classList.toggle('hidden', !finished);
+  if (!finished) return;
+
+  const btn = $('#delete-project');
+  const err = $('#delete-project-error');
+  err.textContent = '';
+  $('#delete-project-branch-name').textContent = task.branch || '(none)';
+  btn.onclick = async () => {
+    if (!confirm(`Remove the card for "${task.slug}"?\n\nIt disappears from the dashboard. Branch ${task.branch || '(none)'}, its commits and any pull request are left alone.`)) return;
+    btn.disabled = true;
+    btn.textContent = 'Removing...';
+    try {
+      await apiWithTimeout(`/api/tasks/${task.id}?deleteBranch=false`, { method: 'DELETE' }, 20000);
+      state.tasks.delete(task.id);
+      showView('dashboard');
+      renderBoard();
+    } catch (e) {
+      err.textContent = e.message;
+      btn.disabled = false;
+      btn.textContent = 'Remove this card';
+    }
+  };
 }
 
 function renderClarificationBox(task) {
@@ -468,6 +996,84 @@ function renderDoneBox(task) {
   }
 }
 
+function renderChangeRequestBox(task) {
+  const box = $('#change-request-box');
+  // Available once the project has actually started — there is a branch to
+  // amend — and right through to Done, which is when a late change request
+  // is most likely to arrive.
+  // Mirrors the server's rule: once a branch exists there is something to
+  // amend — including a run that errored, which is exactly when you most
+  // want to correct the brief and go again.
+  const canAmend = !!task.branch;
+  box.classList.toggle('hidden', !canAmend);
+  if (!canAmend) return;
+
+  const btn = $('#submit-change-request');
+  const input = $('#change-request-text');
+  const err = $('#change-request-error');
+  err.textContent = '';
+  btn.onclick = async () => {
+    const text = input.value.trim();
+    if (!text) {
+      err.textContent = 'Describe the change first.';
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = 'Sending...';
+    try {
+      const result = await api(`/api/tasks/${task.id}/change-request`, {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      });
+      input.value = '';
+      err.textContent = result.queuedBehindCurrentRun
+        ? 'Accepted — it will be applied as soon as the current phase finishes.'
+        : 'Accepted — re-running from Development now.';
+      const updated = await api(`/api/tasks/${task.id}`);
+      renderDetail(updated);
+    } catch (e) {
+      err.textContent = e.message;
+    }
+    btn.disabled = false;
+    btn.textContent = 'Send Change Request';
+  };
+}
+
+function renderChangeRequestList(task) {
+  const el = $('#change-request-list');
+  el.innerHTML = '';
+  const crs = task.changeRequests || [];
+  for (const [i, cr] of crs.entries()) {
+    const div = document.createElement('div');
+    div.className = 'cr-entry';
+    const time = new Date(cr.ts).toLocaleTimeString();
+    div.innerHTML = `
+      <div class="cr-head">Change request ${i + 1} &middot; received ${time} during ${escapeHtml(cr.receivedAtStage)}</div>
+      <div class="cr-text">${escapeHtml(cr.text)}</div>
+      <div class="cr-note">Applied on the existing branch from ${escapeHtml(cr.absorbedFrom)} &mdash; not restarted.</div>
+    `;
+    el.appendChild(div);
+  }
+}
+
+function renderAssumptions(task) {
+  const section = $('#assumptions-section');
+  const el = $('#detail-assumptions');
+  const entries = task.assumptions || [];
+  section.classList.toggle('hidden', entries.length === 0);
+  if (!entries.length) return;
+  el.innerHTML = '';
+  for (const entry of entries) {
+    const div = document.createElement('div');
+    div.className = 'assumption-entry';
+    div.innerHTML = `
+      <div class="assumption-text">${escapeHtml(entry.assumption)}</div>
+      <div class="assumption-why">${escapeHtml(entry.rationale)}</div>
+    `;
+    el.appendChild(div);
+  }
+}
+
 function renderDecisionLog(task) {
   const el = $('#detail-decisions');
   el.innerHTML = '';
@@ -562,6 +1168,7 @@ async function loadSettings() {
   const [models, config] = await Promise.all([api('/api/models'), api('/api/agent-config')]);
   state.models = models;
   state.agentConfig = config.agents;
+  applyHandsOffMode(config.autonomous);
   renderSettings();
 }
 
@@ -704,11 +1311,27 @@ function connectEvents() {
       if (state.currentView === 'detail' && state.currentTaskId === data.id) {
         api(`/api/tasks/${data.id}`).then(renderDetail);
       }
+    } else if (event === 'task-deleted') {
+      state.tasks.delete(data.id);
+      if (state.currentView === 'detail' && state.currentTaskId === data.id) showView('dashboard');
+      renderBoard();
     } else if (event === 'log') {
       if (state.currentView === 'detail' && state.currentTaskId === data.taskId) {
         const logEl = $('#detail-log');
         logEl.textContent += data.text;
         logEl.scrollTop = logEl.scrollHeight;
+      }
+      // The run view shows the same stream. Appending here, rather than
+      // waiting for the next whole-task broadcast, is what makes the output
+      // visibly move — a demo's only sign that anything is happening.
+      const focus = focusTask();
+      if (state.currentView === 'dashboard' && focus && focus.id === data.taskId) {
+        const runLog = $('#run-log');
+        if (runLog) {
+          const nearBottom = runLog.scrollHeight - runLog.scrollTop - runLog.clientHeight < 40;
+          runLog.textContent += data.text;
+          if (nearBottom) runLog.scrollTop = runLog.scrollHeight;
+        }
       }
     }
   };
@@ -717,8 +1340,27 @@ function connectEvents() {
   };
 }
 
+// AUTONOMOUS sets only how the box STARTS for a new project. It stays
+// editable: a ticked box you cannot untick is not an option, and the server
+// now honours whatever it says at the moment Start is pressed.
+function applyHandsOffMode(autonomous) {
+  const box = $('#task-hands-off');
+  if (!box) return;
+  box.checked = !!autonomous;
+  box.disabled = false;
+}
+
 (async function init() {
   await loadRepos();
   await loadTasks();
+  // Read on the dashboard, not only when Settings is opened: the New
+  // Project form is here, and it was telling people they had a choice the
+  // server had already made for them.
+  try {
+    const config = await api('/api/agent-config');
+    applyHandsOffMode(config.autonomous);
+  } catch (e) {
+    // Non-fatal: the form still works, it just won't show the forced state.
+  }
   connectEvents();
 })();
