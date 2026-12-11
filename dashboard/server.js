@@ -40,6 +40,7 @@ const MAX_CLARIFICATION_ROUNDS = 3;
 const MAX_PLAN_REVISIONS = 3;
 const OPENCODE_TIMEOUT_MS = 5 * 60 * 1000;
 const TEST_TIMEOUT_MS = 2 * 60 * 1000;
+const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 const GH_TIMEOUT_MS = 60 * 1000;
 const MAX_LOG_LINES = 500;
 
@@ -496,37 +497,80 @@ async function mergeExistingPR(repo, task) {
 
 // ---------- test detection ----------
 
-function detectTestCommand(repoPath) {
-  try {
-    if (fs.existsSync(path.join(repoPath, 'package.json'))) {
+// One detector for both: how to install this repo's dependencies, and how to
+// run its tests. They are the same decision — the ecosystem that tells you
+// `npm test` is the one that tells you `npm install` has to happen first.
+//
+// Installing used to be missing entirely, which meant a freshly cloned repo
+// (no node_modules, no vendor/) failed Testing for a reason that had nothing
+// to do with the code the factory had just written.
+function detectToolchain(repoPath) {
+  const has = (...names) => names.some((n) => fs.existsSync(path.join(repoPath, n)));
+  const hasGlob = (re) => {
+    try {
+      return fs.readdirSync(repoPath).some((f) => re.test(f));
+    } catch (e) {
+      return false;
+    }
+  };
+
+  if (has('package.json')) {
+    try {
       const pkg = JSON.parse(fs.readFileSync(path.join(repoPath, 'package.json'), 'utf8'));
       const testScript = pkg.scripts && pkg.scripts.test;
-      if (testScript && !/no test specified/i.test(testScript)) return 'npm test';
-    }
-    if (fs.existsSync(path.join(repoPath, 'Package.swift'))) return 'swift test';
-    if (fs.existsSync(path.join(repoPath, 'go.mod'))) return 'go test ./...';
-    if (fs.existsSync(path.join(repoPath, 'Gemfile'))) return 'bundle exec rspec';
-    if (
-      fs.existsSync(path.join(repoPath, 'pytest.ini')) ||
-      fs.existsSync(path.join(repoPath, 'pyproject.toml')) ||
-      fs.existsSync(path.join(repoPath, 'setup.cfg'))
-    ) {
-      try {
-        execSync('python3 -m pytest --version', { cwd: repoPath, stdio: 'ignore' });
-        return 'python3 -m pytest';
-      } catch (e) {
-        return 'python3 -m unittest discover';
+      if (testScript && !/no test specified/i.test(testScript)) {
+        // `npm ci` needs a lockfile and wipes node_modules; `npm install`
+        // copes with either. Skip entirely when modules are already present,
+        // which is the common case on a repo that has been run before.
+        const installed = fs.existsSync(path.join(repoPath, 'node_modules'));
+        const install = installed
+          ? null
+          : has('package-lock.json')
+            ? 'npm ci --no-audit --no-fund'
+            : 'npm install --no-audit --no-fund';
+        return { ecosystem: 'node', install, test: 'npm test' };
       }
+    } catch (e) {
+      // Unparseable package.json — fall through to the other ecosystems.
     }
-    const entries = fs.readdirSync(repoPath);
-    if (entries.some((f) => /^test_.*\.py$/.test(f) || /_test\.py$/.test(f))) {
-      return 'python3 -m unittest discover';
-    }
-  } catch (e) {
-    // fall through to null
   }
-  return null;
+
+  if (has('Package.swift')) return { ecosystem: 'swift', install: null, test: 'swift test' };
+  if (has('go.mod')) return { ecosystem: 'go', install: 'go mod download', test: 'go test ./...' };
+  if (has('Gemfile')) return { ecosystem: 'ruby', install: 'bundle install', test: 'bundle exec rspec' };
+  if (has('Cargo.toml')) return { ecosystem: 'rust', install: 'cargo fetch', test: 'cargo test' };
+
+  // Maven and Gradle both resolve their own dependencies as part of the test
+  // task, so neither needs a separate install step.
+  if (has('pom.xml')) return { ecosystem: 'maven', install: null, test: 'mvn -B -q test' };
+  if (has('build.gradle', 'build.gradle.kts')) {
+    return { ecosystem: 'gradle', install: null, test: has('gradlew') ? './gradlew test' : 'gradle test' };
+  }
+
+  if (hasGlob(/\.(csproj|sln)$/)) return { ecosystem: 'dotnet', install: 'dotnet restore', test: 'dotnet test' };
+
+  if (has('pytest.ini', 'pyproject.toml', 'setup.cfg')) {
+    const install = has('requirements.txt') ? 'python3 -m pip install -r requirements.txt' : null;
+    try {
+      execSync('python3 -m pytest --version', { cwd: repoPath, stdio: 'ignore' });
+      return { ecosystem: 'python', install, test: 'python3 -m pytest' };
+    } catch (e) {
+      return { ecosystem: 'python', install, test: 'python3 -m unittest discover' };
+    }
+  }
+
+  if (hasGlob(/^test_.*\.py$/) || hasGlob(/_test\.py$/)) {
+    const install = has('requirements.txt') ? 'python3 -m pip install -r requirements.txt' : null;
+    return { ecosystem: 'python', install, test: 'python3 -m unittest discover' };
+  }
+
+  return { ecosystem: null, install: null, test: null };
 }
+
+function detectTestCommand(repoPath) {
+  return detectToolchain(repoPath).test;
+}
+
 
 function runShellCommand(cwd, command, timeoutMs) {
   return new Promise((resolve) => {
@@ -926,13 +970,38 @@ async function runTestingPhase(repo, task) {
   commitIfChanges(repo.path, `SF: ${task.slug} - testing (coverage)`);
   recordDecision(task, 'testing', 'Test coverage reviewed/extended', truncate(coverageResult.text || '', 300));
 
-  if (!task.testCommand) task.testCommand = detectTestCommand(repo.path);
+  const toolchain = detectToolchain(repo.path);
+  task.ecosystem = toolchain.ecosystem;
+  if (!task.testCommand) task.testCommand = toolchain.test;
   if (!task.testCommand) {
     appendLog(task, 'testing', 'No test command detected for this repo — skipping test execution.\n');
     task.testResult = { skipped: true };
     setPhaseOutput(task, 'testing', 'No test command detected.');
     setPhase(task, 'testing', 'complete');
     return true;
+  }
+
+  // Install before testing, once per task. A failure here is logged but not
+  // fatal: the tests may still run from what is already vendored, and a
+  // blocked project with no test output at all is worse than one that at
+  // least tried. The real failure, if there is one, shows up in the test run.
+  if (toolchain.install && !task.installRan) {
+    appendLog(task, 'testing', `$ ${toolchain.install}\n`);
+    const installRun = await runShellCommand(repo.path, toolchain.install, INSTALL_TIMEOUT_MS);
+    task.installRan = true;
+    task.installResult = {
+      command: toolchain.install,
+      code: installRun.code,
+      output: truncate(installRun.output, 2000),
+    };
+    appendLog(task, 'testing', truncate(installRun.output, 2000) + '\n');
+    recordDecision(
+      task,
+      'testing',
+      installRun.code === 0 ? 'Dependencies installed' : 'Dependency install failed (continuing)',
+      `\`${toolchain.install}\` exited ${installRun.code}`
+    );
+    saveTasks();
   }
 
   let attempt = 0;
