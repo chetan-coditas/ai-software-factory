@@ -130,7 +130,7 @@ main { width: 100%; padding: 20px 16px; }
 
 .project-board {
   display: grid;
-  grid-template-columns: repeat(9, 1fr);
+  grid-template-columns: repeat(7, 1fr);
   gap: 8px;
   margin-top: 12px;
 }
@@ -764,9 +764,6 @@ main { width: 100%; padding: 20px 16px; }
 
 .board-counts { font: 400 12.5px/1.4 var(--coditas-font-body); color: var(--coditas-grey-1); }
 
-/* The board is now a strip of everything that is not the focused run. */
-.project-board { display: flex; flex-wrap: wrap; gap: 12px; }
-.project-board .project-card { flex: 1 1 240px; max-width: 320px; }
 
 .nav-repo {
   display: inline-flex;
@@ -871,3 +868,63 @@ main { width: 100%; padding: 20px 16px; }
 }
 
 .btn-sm { padding: 7px 14px; font-size: 13px; flex-shrink: 0; }
+
+/* ---------- queue board: cards carry their own progress ---------- */
+
+.card-progress-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  margin: 8px 0 4px;
+}
+.card-progress-label {
+  font: 500 10.5px/1.3 var(--coditas-font-body);
+  color: var(--coditas-grey-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.card-progress-pct {
+  font: 600 10.5px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--coditas-violet);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.card-finish-btn { width: 100%; margin-top: 8px; padding: 6px 8px; font-size: 11.5px; }
+
+/* A queued card has nothing running yet, so it stays quiet. */
+.card-queued { opacity: 0.85; border-style: dashed; }
+.card-queued .progress-fill { background: var(--coditas-grey-2); }
+
+.board-column.column-empty { opacity: 0.6; }
+
+/* History: finished work, laid out to be scanned rather than worked. */
+.history-list { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.history-list .project-card { flex: 1 1 240px; max-width: 300px; }
+.card-history { background: var(--coditas-grey-3); }
+.status-done { background: #dcfce7; color: #15803d; }
+.status-error, .status-blocked { background: #fee2e2; color: var(--coditas-red); }
+
+/* Real measured progress replaces the pulsing bar. */
+.pipe-progress { margin-top: 9px; margin-bottom: 0; }
+.phase-progress { margin-top: 6px; margin-bottom: 0; max-width: 220px; }
+
+.phase-meta {
+  display: inline-flex;
+  gap: 10px;
+  align-items: baseline;
+  margin-left: auto;
+  padding-right: 12px;
+}
+.phase-steps, .phase-time {
+  font: 500 11.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--coditas-grey-1);
+  font-variant-numeric: tabular-nums;
+}
+.phase-item.phase-active .phase-steps { color: var(--coditas-violet); font-weight: 600; }
+.phase-item.phase-stopped .phase-status-label,
+.phase-item.phase-stopped .phase-steps,
+.phase-item.phase-stopped .phase-time { color: var(--coditas-red); }
+.phase-dot.phase-stopped { background: var(--coditas-red); }

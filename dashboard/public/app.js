@@ -262,62 +262,89 @@ function currentActivePhase(task) {
 // than getting separate columns — the card itself is highlighted instead, so
 // "needs your input" stays visible without fragmenting the board further.
 const BOARD_COLUMNS = [
-  { key: 'businessAnalyst', label: 'Business Analyst', stages: ['queued', 'businessAnalysis', 'awaiting_clarification'] },
+  { key: 'todo', label: 'To Do', stages: ['queued'] },
+  { key: 'businessAnalyst', label: 'Business Analyst', stages: ['businessAnalysis', 'awaiting_clarification'] },
   { key: 'architect', label: 'Architect', stages: ['architecture', 'awaiting_approval'] },
   { key: 'development', label: 'Development', stages: ['development'] },
   { key: 'testing', label: 'Testing', stages: ['testing'] },
   { key: 'codeReview', label: 'Code Review', stages: ['codeReview'] },
   { key: 'documentation', label: 'Documentation', stages: ['documentation'] },
-  { key: 'done', label: 'Done', stages: ['done'] },
-  { key: 'blocked', label: 'Blocked', stages: ['blocked'] },
-  { key: 'error', label: 'Error', stages: ['error'] },
 ];
 
-function cardHtml(task) {
-  const total = (task.phases || []).length || 6;
-  const complete = phasesCompleteCount(task);
-  const pct = Math.round((complete / total) * 100);
+// Finished work leaves the board. Done and Error used to sit as two more
+// columns, so a board holding one live project was mostly a monument to
+// old ones; they belong in History, below.
+const HISTORY_STAGES = ['done', 'blocked', 'error'];
+
+// How far through the whole run a task is.
+//
+// Phases carry most of the weight, and the phase in flight contributes its
+// own todo fraction when opencode has published a plan — so the bar moves
+// inside a long Development phase instead of sitting still for ten minutes.
+// Where there is no plan to count, the phase contributes nothing rather
+// than a made-up half, because a bar that invents movement is worse than
+// one that admits it cannot see.
+function taskProgress(task) {
+  const phases = task.phases || [];
+  if (!phases.length) return { percent: 0, label: statusLabel(task.stage), known: false };
+  if (task.stage === 'done') return { percent: 100, label: 'Done', known: true };
+
+  const complete = phases.filter((p) => p.status === 'complete').length;
+  const active = phases.find((p) => p.status === 'active');
+
+  let fraction = 0;
+  let known = false;
+  if (active && active.todoTotal) {
+    fraction = active.todoDone / active.todoTotal;
+    known = true;
+  }
+
+  const percent = Math.min(100, Math.round(((complete + fraction) / phases.length) * 100));
+  const label = active ? (active.agent || active.name) : statusLabel(task.stage);
+  return { percent, label, known };
+}
+
+
+function cardHtml(task, { history = false } = {}) {
   const needsInput = task.stage === 'awaiting_clarification' || task.stage === 'awaiting_approval';
   const excerpt = task.problemStatement.length > 70 ? task.problemStatement.slice(0, 70) + '...' : task.problemStatement;
+  const stopped = HISTORY_STAGES.includes(task.stage);
+  const waiting = task.stage === 'queued';
+  const progress = taskProgress(task);
 
   const div = document.createElement('div');
-  div.className = `project-card${needsInput ? ' needs-input' : ''}`;
-  // Every card carries one control, and which one depends on whether the
-  // project is still going: a stopped one can be cleared away, a running
-  // one can be landed where it stands. Offering remove on a running project
-  // would only produce a 409 from the server.
-  const stopped = ['done', 'blocked', 'error'].includes(task.stage);
-  const removable = stopped;
-  const finishable = !stopped;
+  div.className = `project-card${needsInput ? ' needs-input' : ''}${history ? ' card-history' : ''}${task.stage === 'queued' ? ' card-queued' : ''}`;
 
   div.innerHTML = `
     <div class="project-card-header">
       <span class="project-slug">${escapeHtml(task.slug)}</span>
       ${task.handsOff ? '<span class="status-badge status-hands-off">Hands-Off</span>' : ''}
       ${needsInput ? `<span class="status-badge status-awaiting">${task.stage === 'awaiting_clarification' ? 'Needs Answer' : 'Needs Approval'}</span>` : ''}
-      ${task.stage === 'error' || task.stage === 'blocked' ? `<span class="status-badge status-blocked">${escapeHtml(statusLabel(task.stage))}</span>` : ''}
-      ${removable ? `<button class="card-remove" type="button" aria-label="Remove ${escapeHtml(task.slug)}" title="Remove this project">&times;</button>` : ''}
-      ${finishable ? `<button class="card-finish" type="button" aria-label="Finish ${escapeHtml(task.slug)} now" title="Finish now and mark Done">&#10003;</button>` : ''}
+      ${stopped ? `<span class="status-badge status-${task.stage}">${escapeHtml(statusLabel(task.stage))}</span>` : ''}
+      ${stopped ? `<button class="card-remove" type="button" aria-label="Remove ${escapeHtml(task.slug)}" title="Remove from history">&times;</button>` : ''}
     </div>
     <p class="project-problem">${escapeHtml(excerpt)}</p>
-    <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+    ${stopped ? '' : `
+      <div class="card-progress-line">
+        <span class="card-progress-label">${escapeHtml(progress.label)}</span>
+        <span class="card-progress-pct">${progress.percent}%</span>
+      </div>
+      <div class="progress-bar"><div class="progress-fill" style="width:${progress.percent}%"></div></div>
+      ${waiting ? '' : '<button class="card-finish-btn btn-warning btn-sm" type="button">Finish now</button>'}
+    `}
   `;
 
   div.onclick = () => openDetail(task.id);
 
-  if (removable) {
-    // A board column is ~150px wide, far too narrow for a confirmation laid
-    // out inside the card — the first version wrapped the branch name over
-    // four lines and pushed its own buttons out of the card. One centred
-    // dialog instead, which has room whatever the column width.
+  if (stopped) {
+    // A column is ~150px wide, far too narrow for a confirmation laid out
+    // inside the card. One centred dialog instead.
     div.querySelector('.card-remove').onclick = (e) => {
       e.stopPropagation();
       openRemoveDialog(task);
     };
-  }
-
-  if (finishable) {
-    div.querySelector('.card-finish').onclick = (e) => {
+  } else if (!waiting) {
+    div.querySelector('.card-finish-btn').onclick = (e) => {
       e.stopPropagation();
       openFinishDialog(task);
     };
@@ -474,11 +501,9 @@ let runTicker = null;
 function focusTask() {
   const scoped = [...state.tasks.values()]
     .filter((t) => !state.activeRepoId || t.repoId === state.activeRepoId);
-  const live = scoped.filter((t) => RUNNING_STAGES.includes(t.stage));
-  if (live.length) return live.sort((a, b) => b.updatedAt - a.updatedAt)[0];
-  // Nothing running: keep the last finished run on screen rather than an
-  // empty page — after a demo that result is what people want to look at.
-  return scoped.sort((a, b) => b.updatedAt - a.updatedAt)[0] || null;
+  const live = scoped.filter((t) => RUNNING_STAGES.includes(t.stage) && t.stage !== 'queued');
+  if (!live.length) return null;
+  return live.sort((a, b) => b.updatedAt - a.updatedAt)[0];
 }
 
 function hhmmss(ms) {
@@ -549,7 +574,6 @@ function renderRunView() {
   const activePhase = currentActivePhase(task);
   $('#run-model').textContent = (activePhase && activePhase.model) || '';
 
-  wireStickyBar(task, running);
   renderPipelineStrip(task);
   renderEvidence(task);
   renderRailAssumptions(task);
@@ -577,8 +601,6 @@ function renderRunView() {
       if (!t || !RUNNING_STAGES.includes(t.stage)) { clearInterval(runTicker); runTicker = null; return; }
       $('#run-elapsed').textContent = hhmmss(Date.now() - t.createdAt);
       $('#run-phase-elapsed').textContent = runClockLabel(t);
-      const sticky = $('#sticky-elapsed');
-      if (sticky) sticky.textContent = hhmmss(Date.now() - t.createdAt);
       // The live node carries its own clock, so a phase that has been
       // going too long is visible on the strip, not just in the hero.
       const node = $('#pipeline-strip .pipe-active .pipe-time');
@@ -599,31 +621,6 @@ function runClockLabel(task) {
   return `elapsed · ${active.agent || active.name} ${mmss(ms)}`;
 }
 
-// The hero carries Finish now, and on a long run it scrolls off the top
-// just as the live output becomes the thing you are watching. This bar
-// takes over then, so the deadline button is never out of reach.
-let stickyObserver = null;
-
-function wireStickyBar(task, running) {
-  const bar = $('#run-sticky');
-  if (!bar) return;
-
-  if (stickyObserver) { stickyObserver.disconnect(); stickyObserver = null; }
-  if (!running) { bar.classList.add('hidden'); return; }
-
-  $('#sticky-stage').textContent = statusLabel(task.stage);
-  $('#sticky-title').textContent = task.problemStatement || task.slug;
-  $('#sticky-elapsed').textContent = hhmmss(Date.now() - task.createdAt);
-  $('#sticky-finish').onclick = () => openFinishDialog(task);
-
-  const hero = document.querySelector('.run-hero');
-  if (!hero || typeof IntersectionObserver !== 'function') return;
-  stickyObserver = new IntersectionObserver(([entry]) => {
-    bar.classList.toggle('hidden', entry.isIntersecting);
-  }, { threshold: 0 });
-  stickyObserver.observe(hero);
-}
-
 function renderPipelineStrip(task) {
   const strip = $('#pipeline-strip');
   strip.innerHTML = '';
@@ -642,13 +639,18 @@ function renderPipelineStrip(task) {
       : status;
     const ms = phaseElapsed(phase, task);
     const time = ms === null ? '' : mmss(ms);
+    const pct = phase.todoTotal ? Math.round((phase.todoDone / phase.todoTotal) * 100) : null;
+    const text = status === 'active' && pct !== null
+      ? `${phase.todoDone}/${phase.todoTotal} steps · ${pct}%`
+      : String(detail).slice(0, 60);
+
     div.innerHTML = `
       <div class="pipe-agent">${escapeHtml(phase.agent || phase.name)}</div>
       <div class="pipe-line">
-        <span class="pipe-detail">${escapeHtml(String(detail).slice(0, 60))}</span>
+        <span class="pipe-detail">${escapeHtml(text)}</span>
         <span class="pipe-time">${escapeHtml(time)}</span>
       </div>
-      ${status === 'active' ? '<div class="pipe-bar"><div class="pipe-bar-fill"></div></div>' : ''}
+      ${status === 'active' ? `<div class="progress-bar pipe-progress"><div class="progress-fill" style="width:${pct === null ? 0 : pct}%"></div></div>` : ''}
     `;
     strip.appendChild(div);
   }
@@ -732,27 +734,60 @@ function renderBoard() {
 
   const all = [...state.tasks.values()];
   const scoped = state.activeRepoId ? all.filter((t) => t.repoId === state.activeRepoId) : all;
-  const focus = focusTask();
-  // The focused run already fills the screen above; repeating it here would
-  // be the same card twice.
-  const rest = scoped.filter((t) => !focus || t.id !== focus.id).sort((a, b) => b.updatedAt - a.updatedAt);
+  const live = scoped.filter((t) => !HISTORY_STAGES.includes(t.stage));
 
-  const running = scoped.filter((t) => RUNNING_STAGES.includes(t.stage)).length;
-  const done = scoped.filter((t) => t.stage === 'done').length;
-  const stuck = scoped.filter((t) => t.stage === 'error' || t.stage === 'blocked').length;
-  $('#board-counts').textContent = scoped.length
-    ? `${running} running · ${done} done · ${stuck} needs attention`
+  const running = live.filter((t) => t.stage !== 'queued').length;
+  const queued = live.filter((t) => t.stage === 'queued').length;
+  $('#board-counts').textContent = live.length
+    ? `${running} in flight · ${queued} waiting`
     : '';
 
-  if (rest.length === 0) {
-    const repo = state.repos.find((r) => r.id === state.activeRepoId);
-    container.innerHTML = state.repos.length === 0
-      ? '<p class="section-subtitle">No repos connected yet — connect one above to start.</p>'
-      : `<p class="section-subtitle">Nothing else for <strong>${escapeHtml(repo ? repo.name : '')}</strong> yet.</p>`;
+  if (state.repos.length === 0) {
+    container.innerHTML = '<p class="section-subtitle">No repos connected yet — connect one above to start.</p>';
+    renderHistory(scoped);
     return;
   }
 
-  for (const task of rest) container.appendChild(cardHtml(task));
+  // Columns stay even when empty: the shape of the pipeline is the point,
+  // and a lane appearing and vanishing as work moves is harder to read
+  // than one that is simply empty.
+  for (const col of BOARD_COLUMNS) {
+    const tasks = live.filter((t) => col.stages.includes(t.stage));
+    const colDiv = document.createElement('div');
+    colDiv.className = `board-column${tasks.length ? '' : ' column-empty'}`;
+    colDiv.innerHTML = `
+      <div class="board-column-header">
+        <span class="board-column-title">${escapeHtml(col.label)}</span>
+        <span class="board-column-count">${tasks.length || ''}</span>
+      </div>
+    `;
+    const body = document.createElement('div');
+    body.className = 'board-column-cards';
+    for (const task of tasks.sort((x, y) => x.createdAt - y.createdAt)) {
+      body.appendChild(cardHtml(task));
+    }
+    colDiv.appendChild(body);
+    container.appendChild(colDiv);
+  }
+
+  renderHistory(scoped);
+}
+
+function renderHistory(scoped) {
+  const list = $('#history-list');
+  const done = scoped.filter((t) => HISTORY_STAGES.includes(t.stage))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const ok = done.filter((t) => t.stage === 'done').length;
+  const bad = done.length - ok;
+  $('#history-counts').textContent = done.length ? `${ok} done · ${bad} stopped` : '';
+
+  list.innerHTML = '';
+  if (!done.length) {
+    list.innerHTML = '<p class="section-subtitle">Nothing finished yet.</p>';
+    return;
+  }
+  for (const task of done) list.appendChild(cardHtml(task, { history: true }));
 }
 
 async function loadTasks() {
@@ -813,7 +848,20 @@ $('#task-form').addEventListener('submit', async (e) => {
 
 async function openDetail(taskId) {
   state.currentTaskId = taskId;
-  const task = await api(`/api/tasks/${taskId}`);
+  let task;
+  try {
+    task = await api(`/api/tasks/${taskId}`);
+  } catch (e) {
+    // A card whose project is no longer on the server used to throw into
+    // the console and leave the click doing nothing at all. Drop the stale
+    // card and say so, rather than looking broken.
+    state.tasks.delete(taskId);
+    state.currentTaskId = null;
+    renderBoard();
+    const counts = $('#board-counts');
+    if (counts) counts.textContent = 'That project is no longer on the server — card removed.';
+    return;
+  }
   state.tasks.set(task.id, task);
   renderDetail(task);
   showView('detail');
@@ -969,15 +1017,26 @@ function renderPhaseTimeline(task) {
   container.innerHTML = '';
   const phases = task.phases && task.phases.length ? task.phases : PHASE_ORDER.map((name) => ({ name, agent: name, status: 'pending', model: null }));
   for (const phase of phases) {
+    const runLive = RUNNING_STAGES.includes(task.stage);
+    const status = (!runLive && phase.status === 'active') ? 'stopped' : phase.status;
+    const ms = phaseElapsed(phase, task);
+    const steps = phase.todoTotal ? `${phase.todoDone}/${phase.todoTotal} steps` : '';
+    const pct = phase.todoTotal ? Math.round((phase.todoDone / phase.todoTotal) * 100) : null;
+
     const div = document.createElement('div');
-    div.className = `phase-item phase-${phase.status}`;
+    div.className = `phase-item phase-${status}`;
     div.innerHTML = `
-      <span class="phase-dot phase-${phase.status}"></span>
+      <span class="phase-dot phase-${status}"></span>
       <div class="phase-info">
         <div class="phase-agent">${escapeHtml(phase.agent)}</div>
         ${phase.model ? `<div class="phase-model">${escapeHtml(phase.model)}</div>` : ''}
+        ${status === 'active' && pct !== null ? `<div class="progress-bar phase-progress"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
       </div>
-      <span class="phase-status-label">${escapeHtml(phase.status)}</span>
+      <span class="phase-meta">
+        ${steps ? `<span class="phase-steps">${escapeHtml(steps)}</span>` : ''}
+        ${ms === null ? '' : `<span class="phase-time">${mmss(ms)}</span>`}
+      </span>
+      <span class="phase-status-label">${escapeHtml(status)}</span>
     `;
     container.appendChild(div);
   }

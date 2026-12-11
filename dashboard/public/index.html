@@ -19,16 +19,53 @@
     </div>
   </nav>
 
-  <div id="run-sticky" class="run-sticky hidden">
-    <span class="run-dot"></span>
-    <span id="sticky-stage" class="sticky-stage"></span>
-    <span id="sticky-title" class="sticky-title"></span>
-    <span id="sticky-elapsed" class="sticky-elapsed"></span>
-    <button type="button" id="sticky-finish" class="btn-warning btn-sm">Finish now</button>
-  </div>
-
   <main>
     <section id="view-dashboard" class="view">
+      <div class="panel-row">
+        <div class="panel" id="repos-panel">
+          <h2 class="panel-title">Connected Repositories</h2>
+          <form id="repo-form" class="inline-form">
+            <input type="text" id="repo-path" placeholder="e.g. /Users/you/projects/my-app" required />
+            <button type="button" id="browse-folder-btn" class="btn-secondary">Browse...</button>
+            <input type="text" id="repo-name" placeholder="nickname (optional), e.g. my-app" />
+            <button type="submit" class="btn-primary">Connect</button>
+          </form>
+          <div id="repo-error" class="error"></div>
+          <ul id="repo-list" class="repo-list"></ul>
+        </div>
+
+        <div class="panel" id="new-project-panel">
+          <h2 class="panel-title">Select a repo</h2>
+          <form id="task-form" class="inline-form stacked">
+            <select id="task-repo" required></select>
+            <textarea id="task-problem" placeholder="Describe what to build or fix, e.g.: Add a function parse_date(s) to utils.py that parses &quot;YYYY-MM-DD&quot; strings into date objects and raises ValueError on invalid input, with unit tests for valid and invalid cases." rows="3" required></textarea>
+            <label class="file-upload">
+              Or upload a requirements file (.md):
+              <input type="file" id="task-file" accept=".md,.markdown,text/markdown,text/plain">
+            </label>
+            <span id="task-file-name" class="hint"></span>
+            <label class="checkbox-label">
+              <input type="checkbox" id="task-hands-off" />
+              Hands-Off mode — fully autonomous, no clarifying questions, plan auto-approves
+            </label>
+            <button type="submit" class="btn-cta">Start Task</button>
+          </form>
+          <div id="task-error" class="error"></div>
+        </div>
+      </div>
+
+      <div class="board-head">
+        <h2 class="section-title">Pipeline</h2>
+        <span id="board-counts" class="board-counts"></span>
+      </div>
+      <div id="project-board" class="project-board"></div>
+
+      <div class="board-head">
+        <h2 class="section-title">History</h2>
+        <span id="history-counts" class="board-counts"></span>
+      </div>
+      <div id="history-list" class="history-list"></div>
+
       <section id="run-view" class="run-view hidden">
         <div class="run-hero">
           <div class="run-hero-main">
@@ -86,44 +123,6 @@
         </div>
       </section>
 
-      <div class="panel-row">
-        <div class="panel" id="repos-panel">
-          <h2 class="panel-title">Connected Repositories</h2>
-          <form id="repo-form" class="inline-form">
-            <input type="text" id="repo-path" placeholder="e.g. /Users/you/projects/my-app" required />
-            <button type="button" id="browse-folder-btn" class="btn-secondary">Browse...</button>
-            <input type="text" id="repo-name" placeholder="nickname (optional), e.g. my-app" />
-            <button type="submit" class="btn-primary">Connect</button>
-          </form>
-          <div id="repo-error" class="error"></div>
-          <ul id="repo-list" class="repo-list"></ul>
-        </div>
-
-        <div class="panel" id="new-project-panel">
-          <h2 class="panel-title">Select a repo</h2>
-          <form id="task-form" class="inline-form stacked">
-            <select id="task-repo" required></select>
-            <textarea id="task-problem" placeholder="Describe what to build or fix, e.g.: Add a function parse_date(s) to utils.py that parses &quot;YYYY-MM-DD&quot; strings into date objects and raises ValueError on invalid input, with unit tests for valid and invalid cases." rows="3" required></textarea>
-            <label class="file-upload">
-              Or upload a requirements file (.md):
-              <input type="file" id="task-file" accept=".md,.markdown,text/markdown,text/plain">
-            </label>
-            <span id="task-file-name" class="hint"></span>
-            <label class="checkbox-label">
-              <input type="checkbox" id="task-hands-off" />
-              Hands-Off mode — fully autonomous, no clarifying questions, plan auto-approves
-            </label>
-            <button type="submit" class="btn-cta">Start Task</button>
-          </form>
-          <div id="task-error" class="error"></div>
-        </div>
-      </div>
-
-      <div class="board-head">
-        <h2 class="section-title">Everything else</h2>
-        <span id="board-counts" class="board-counts"></span>
-      </div>
-      <div id="project-board" class="project-board"></div>
     </section>
 
     <section id="view-detail" class="view hidden">
