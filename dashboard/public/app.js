@@ -293,6 +293,7 @@ function cardHtml(task) {
   div.innerHTML = `
     <div class="project-card-header">
       <span class="project-slug">${escapeHtml(task.slug)}</span>
+      ${task.handsOff ? '<span class="status-badge status-hands-off">Hands-Off</span>' : ''}
       ${needsInput ? `<span class="status-badge status-awaiting">${task.stage === 'awaiting_clarification' ? 'Needs Answer' : 'Needs Approval'}</span>` : ''}
       ${task.stage === 'error' || task.stage === 'blocked' ? `<span class="status-badge status-blocked">${escapeHtml(statusLabel(task.stage))}</span>` : ''}
       ${removable ? `<button class="card-remove" type="button" aria-label="Remove ${escapeHtml(task.slug)}" title="Remove this project">&times;</button>` : ''}
@@ -501,20 +502,49 @@ async function loadTasks() {
   renderBoard();
 }
 
+$('#task-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  $('#task-error').textContent = '';
+  $('#task-file-name').textContent = '';
+  if (!file) return;
+  if (!/\.(md|markdown)$/i.test(file.name)) {
+    $('#task-error').textContent = 'Please choose a .md file.';
+    e.target.value = '';
+    return;
+  }
+  if (file.size > 90 * 1024) {
+    $('#task-error').textContent = 'File is too large (max ~90 KB).';
+    e.target.value = '';
+    return;
+  }
+  const text = (await file.text()).trim();
+  if (!text) {
+    $('#task-error').textContent = 'The file is empty.';
+    e.target.value = '';
+    return;
+  }
+  $('#task-problem').value = text;
+  $('#task-file-name').textContent = `Loaded ${file.name} — review or edit above before starting.`;
+});
+
 $('#task-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   $('#task-error').textContent = '';
   const repoId = $('#task-repo').value;
   const problemStatement = $('#task-problem').value.trim();
+  const handsOff = $('#task-hands-off').checked;
   if (!repoId) {
     $('#task-error').textContent = 'Connect a repo first.';
     return;
   }
   try {
-    const task = await api('/api/tasks', { method: 'POST', body: JSON.stringify({ repoId, problemStatement }) });
+    const task = await api('/api/tasks', { method: 'POST', body: JSON.stringify({ repoId, problemStatement, handsOff }) });
     state.tasks.set(task.id, task);
     renderBoard();
     $('#task-problem').value = '';
+    $('#task-hands-off').checked = false;
+    $('#task-file').value = '';
+    $('#task-file-name').textContent = '';
   } catch (err) {
     $('#task-error').textContent = err.message;
   }
@@ -533,7 +563,7 @@ async function openDetail(taskId) {
 function renderDetail(task) {
   $('#detail-title').textContent = task.slug;
   $('#detail-meta').textContent =
-    `Repo: ${repoName(task.repoId)}\nStatus: ${statusLabel(task.stage)}\nBranch: ${task.branch || '-'}${task.modelSwaps ? `\nModel swaps: ${task.modelSwaps}` : ''}\n\nProblem statement:\n${task.problemStatement}`;
+    `Repo: ${repoName(task.repoId)}\nStatus: ${statusLabel(task.stage)}\nMode: ${task.handsOff ? 'Hands-Off (fully autonomous)' : 'Interactive'}\nBranch: ${task.branch || '-'}${task.modelSwaps ? `\nModel swaps: ${task.modelSwaps}` : ''}\n\nProblem statement:\n${task.problemStatement}`;
 
   renderClarificationBox(task);
   renderApprovalBox(task);
@@ -879,6 +909,22 @@ async function loadSettings() {
   const [models, config] = await Promise.all([api('/api/models'), api('/api/agent-config')]);
   state.models = models;
   state.agentConfig = config.agents;
+
+  // A server started with AUTONOMOUS runs every project hands-off whatever
+  // the box says, so show it ticked and disabled rather than letting the
+  // form imply a choice that is not being offered.
+  const box = $('#task-hands-off');
+  if (box && config.autonomous) {
+    box.checked = true;
+    box.disabled = true;
+    const label = box.closest('label');
+    if (label && !label.querySelector('.hands-off-forced')) {
+      const note = document.createElement('span');
+      note.className = 'hands-off-forced';
+      note.textContent = ' (this server runs every project hands-off)';
+      label.appendChild(note);
+    }
+  }
   renderSettings();
 }
 
@@ -973,7 +1019,10 @@ function renderReport(report, taskId) {
     container.appendChild(div);
   }
 
-  section('1. Project Overview', `Repository: ${report.projectOverview.repo || 'N/A'}\nStatus: ${report.projectOverview.status}`);
+  section(
+    '1. Project Overview',
+    `Repository: ${report.projectOverview.repo || 'N/A'}\nStatus: ${report.projectOverview.status}\nRun mode: ${report.projectOverview.handsOff ? 'Hands-Off (fully autonomous)' : 'Interactive (human clarifications/approval)'}`
+  );
   section('2. Original Requirements', report.projectOverview.problemStatement);
 
   const clarText = report.clarifications.length

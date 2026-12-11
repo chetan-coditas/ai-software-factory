@@ -86,6 +86,14 @@ const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || '/Users/coditas/.openco
 // hands-off pipeline stops at the Architect and never resumes.
 // Default ON; set AUTONOMOUS=false in .env for the supervised behaviour.
 const AUTONOMOUS = String(process.env.AUTONOMOUS ?? 'true').toLowerCase() !== 'false';
+
+// A run is hands-off if the project was marked so when it was started, or
+// if this server is running autonomously by default. Asked in one place so
+// the Business Analyst and the Architect can never disagree about it
+// mid-run.
+function isHandsOff(task) {
+  return !!(task && task.handsOff) || AUTONOMOUS;
+}
 // Even when supervised, a gate must not wait forever: an unanswered prompt
 // used to hang the task for the life of the process.
 const HUMAN_GATE_TIMEOUT_MS = Number(process.env.HUMAN_GATE_TIMEOUT_MS || 15 * 60 * 1000);
@@ -848,7 +856,18 @@ async function runBusinessAnalystPhase(repo, task) {
   setStage(task, 'businessAnalysis');
 
   while (true) {
-    const mustFinishNow = AUTONOMOUS || task.clarifications.length >= MAX_CLARIFICATION_ROUNDS;
+    // Hands-Off: the Business Analyst never asks, and proceeds on its own
+    // best judgement instead of pausing for a human.
+    //
+    // Two independent ways to get there, and either is enough: the
+    // per-project checkbox from main, or AUTONOMOUS, the server-wide
+    // default added on this branch. Keeping both matters — an unticked box
+    // must not quietly reinstate a human gate on a server that was started
+    // to run unattended, and a server left interactive must still honour a
+    // project explicitly marked hands-off.
+    const mustFinishNow = isHandsOff(task) || task.clarifications.length >= MAX_CLARIFICATION_ROUNDS;
+    // effectiveBrief, not problemStatement: it folds in any mid-run change
+    // requests, which is the whole point of that feature.
     const result = await runOpenCode(repo.path, buildBusinessAnalystPrompt(effectiveBrief(task), task.clarifications, mustFinishNow), task, 'businessAnalyst');
     const text = result.text || '';
     const questionMatch = /QUESTION:\s*(.+)/i.exec(text);
@@ -936,13 +955,20 @@ async function runArchitectPhase(repo, task) {
     saveTasks();
     recordDecision(task, 'architecture', `Plan drafted (round ${task.planApproval.round + 1})`, task.planResult.approach || '(no APPROACH line parsed)');
 
-    if (AUTONOMOUS) {
+    // The other half of hands-off: the plan auto-approves rather than
+    // pausing, and there is no revision loop, because there is no human to
+    // ask for revisions.
+    if (isHandsOff(task)) {
       task.planApproval.status = 'approved';
+      // Recorded as an assumption rather than a decision: nobody chose
+      // this plan, the factory proceeded because no one was there to say
+      // otherwise. An unattended run is only trustworthy if every
+      // unprompted call it made is visible afterwards.
       recordAssumption(
         task,
         'architecture',
         'Plan approved without human review',
-        task.planResult.approach || 'Autonomous run — the Architect\'s plan was accepted as drafted.'
+        task.planResult.approach || 'Hands-off run — the Architect\'s plan was accepted as drafted.'
       );
       setPhase(task, 'architect', 'complete');
       setStage(task, 'architecture');
@@ -1341,6 +1367,7 @@ function buildReportData(task, repo) {
       createdAt: task.createdAt,
       completedAt: task.updatedAt,
       status: task.stage,
+      handsOff: !!task.handsOff,
     },
     requirementsDoc: task.requirementsDoc || null,
     clarifications: task.clarifications || [],
@@ -1473,7 +1500,7 @@ app.get('/api/tasks/:id', (req, res) => {
 });
 
 app.post('/api/tasks', (req, res) => {
-  const { repoId, problemStatement } = req.body || {};
+  const { repoId, problemStatement, handsOff } = req.body || {};
   if (!repoId || !problemStatement) return res.status(400).json({ error: 'repoId and problemStatement are required' });
   const repo = repos.find((r) => r.id === repoId);
   if (!repo) return res.status(404).json({ error: 'repo not found' });
@@ -1485,6 +1512,11 @@ app.post('/api/tasks', (req, res) => {
     repoId,
     slug,
     problemStatement,
+    // Recorded as it will actually run, not merely as it was ticked. With
+    // AUTONOMOUS set, an unticked box still produces a hands-off run — and
+    // a card and a judge's report that called that "Interactive" would be
+    // stating the opposite of what happened.
+    handsOff: !!handsOff || AUTONOMOUS,
     stage: 'queued',
     log: [],
     createdAt: Date.now(),
@@ -1854,6 +1886,7 @@ app.get('/api/tasks/:id/report.pdf', (req, res) => {
   h2('1. Project Overview');
   body(`Repository: ${report.projectOverview.repo || 'N/A'}`);
   body(`Status: ${report.projectOverview.status}`);
+  body(`Run mode: ${report.projectOverview.handsOff ? 'Hands-Off (fully autonomous)' : 'Interactive (human clarifications/approval)'}`);
 
   h2('2. Original Requirements');
   body(report.projectOverview.problemStatement);
