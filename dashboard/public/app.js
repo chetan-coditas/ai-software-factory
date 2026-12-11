@@ -440,59 +440,237 @@ function setActiveRepo(repoId) {
 // Switching happens where the repos already are: the Connected Repositories
 // list, and the task form's dropdown.
 function renderBoardRepoName() {
-  const nameEl = $('#board-repo-name');
-  if (!nameEl) return;
+  const pill = $('#nav-repo');
+  const nameEl = $('#nav-repo-name');
+  if (!nameEl || !pill) return;
 
   if (state.repos.length === 0) {
     nameEl.textContent = '';
+    pill.classList.add('hidden');
     return;
   }
+  pill.classList.remove('hidden');
 
   if (!state.repos.some((r) => r.id === state.activeRepoId)) {
     state.activeRepoId = state.repos[0].id;
   }
 
   const active = state.repos.find((r) => r.id === state.activeRepoId);
-  nameEl.textContent = active ? ` — ${active.name}` : '';
+  nameEl.textContent = active ? active.name : '';
+}
+
+// ---------- run view ----------
+//
+// The board gave nine equal columns to a pipeline that usually holds one
+// project: eight empty, the live card 150px wide, and nothing anywhere
+// saying how long it had been going. At a demo there is one run that
+// matters, so it takes the screen and everything else becomes a strip.
+
+const RUNNING_STAGES = ['queued', 'businessAnalysis', 'awaiting_clarification',
+  'architecture', 'awaiting_approval', 'development', 'testing', 'codeReview', 'documentation'];
+
+let runTicker = null;
+
+function focusTask() {
+  const scoped = [...state.tasks.values()]
+    .filter((t) => !state.activeRepoId || t.repoId === state.activeRepoId);
+  const live = scoped.filter((t) => RUNNING_STAGES.includes(t.stage));
+  if (live.length) return live.sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  // Nothing running: keep the last finished run on screen rather than an
+  // empty page — after a demo that result is what people want to look at.
+  return scoped.sort((a, b) => b.updatedAt - a.updatedAt)[0] || null;
+}
+
+function hhmmss(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = String(Math.floor(total / 3600)).padStart(2, '0');
+  const m = String(Math.floor((total % 3600) / 60)).padStart(2, '0');
+  const sec = String(total % 60).padStart(2, '0');
+  return `${h}:${m}:${sec}`;
+}
+
+function renderRunView() {
+  const view = $('#run-view');
+  const task = focusTask();
+
+  if (!task) {
+    view.classList.add('hidden');
+    if (runTicker) { clearInterval(runTicker); runTicker = null; }
+    return;
+  }
+  view.classList.remove('hidden');
+
+  const running = RUNNING_STAGES.includes(task.stage);
+  view.classList.toggle('run-view-finished', !running);
+
+  $('#run-stage').textContent = running
+    ? `RUNNING · ${statusLabel(task.stage).toUpperCase()}`
+    : statusLabel(task.stage).toUpperCase();
+  $('#run-mode').classList.toggle('hidden', !task.handsOff);
+  $('#run-title').textContent = task.problemStatement || task.slug;
+
+  const meta = [task.branch || '(no branch yet)'];
+  if (task.baseBranch) meta.push(`base ${task.baseBranch}`);
+  if (task.modelSwaps) meta.push(`${task.modelSwaps} model swap(s)`);
+  $('#run-meta').textContent = meta.join('  ·  ');
+
+  // A run that has stopped shows its final duration, not a clock still
+  // counting: the difference between "working" and "stalled" is the whole
+  // point of putting a timer here.
+  const endAt = running ? Date.now() : task.updatedAt;
+  $('#run-elapsed').textContent = hhmmss(endAt - task.createdAt);
+  $('#run-phase-elapsed').textContent = running ? 'elapsed' : 'total';
+
+  const finishBtn = $('#run-finish');
+  finishBtn.classList.toggle('hidden', !running);
+  finishBtn.disabled = false;
+  finishBtn.textContent = 'Finish now';
+  finishBtn.onclick = () => openFinishDialog(task);
+
+  $('#run-stream-state').textContent = running ? 'streaming' : 'ended';
+  const activePhase = currentActivePhase(task);
+  $('#run-model').textContent = (activePhase && activePhase.model) || '';
+
+  renderPipelineStrip(task);
+  renderEvidence(task);
+  renderRailAssumptions(task);
+  renderRunChangeRequest(task);
+
+  const log = $('#run-log');
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  log.textContent = (task.log || []).map((l) => l.text).join('');
+  if (atBottom) log.scrollTop = log.scrollHeight;
+
+  // The PDF is the judge-facing artefact, so it is offered straight from
+  // the run view rather than only from the detail page.
+  const reportBtn = $('#run-report');
+  reportBtn.onclick = () => openReport(task.id);
+  reportBtn.disabled = task.stage === 'queued';
+
+  if (runTicker) clearInterval(runTicker);
+  if (running) {
+    runTicker = setInterval(() => {
+      const t = state.tasks.get(task.id);
+      if (!t || !RUNNING_STAGES.includes(t.stage)) { clearInterval(runTicker); runTicker = null; return; }
+      $('#run-elapsed').textContent = hhmmss(Date.now() - t.createdAt);
+    }, 1000);
+  }
+}
+
+function renderPipelineStrip(task) {
+  const strip = $('#pipeline-strip');
+  strip.innerHTML = '';
+  for (const phase of task.phases || []) {
+    const div = document.createElement('div');
+    div.className = `pipe-node pipe-${phase.status}`;
+    const detail = phase.status === 'complete' ? 'done'
+      : phase.status === 'active' ? (phase.output || 'working...')
+      : phase.status;
+    div.innerHTML = `
+      <div class="pipe-agent">${escapeHtml(phase.agent || phase.name)}</div>
+      <div class="pipe-detail">${escapeHtml(String(detail).slice(0, 60))}</div>
+      ${phase.status === 'active' ? '<div class="pipe-bar"><div class="pipe-bar-fill"></div></div>' : ''}
+    `;
+    strip.appendChild(div);
+  }
+}
+
+function renderEvidence(task) {
+  const rows = [];
+  rows.push(['Branch', task.branch || '—', '']);
+  rows.push(['Mode', task.handsOff ? 'Hands-Off' : 'Interactive', '']);
+
+  if (task.testResult) {
+    if (task.testResult.skipped) rows.push(['Tests', 'no test command found', 'muted']);
+    else rows.push(['Tests', task.testResult.code === 0 ? 'passed' : `failed (exit ${task.testResult.code})`,
+      task.testResult.code === 0 ? 'good' : 'bad']);
+  } else {
+    rows.push(['Tests', 'not run yet', 'muted']);
+  }
+
+  rows.push(['Review', task.reviewResult ? task.reviewResult.verdict : 'pending',
+    task.reviewResult && task.reviewResult.verdict === 'APPROVED' ? 'good' : '']);
+
+  if (task.prUrl) rows.push(['Pull request', `#${task.prNumber}${task.prStatus === 'merged' ? ' · merged' : ''}`, 'link', task.prUrl]);
+  else rows.push(['Pull request', 'opens on Done', 'muted']);
+
+  $('#run-evidence').innerHTML = rows.map(([k, v, cls, href]) => `
+    <div class="evidence-row">
+      <dt>${escapeHtml(k)}</dt>
+      <dd class="${cls || ''}">${href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(v)}</a>` : escapeHtml(v)}</dd>
+    </div>`).join('');
+}
+
+function renderRailAssumptions(task) {
+  const list = task.assumptions || [];
+  $('#run-assumptions-card').classList.toggle('hidden', list.length === 0);
+  $('#run-assumptions').innerHTML = list.map((a) => `
+    <div class="assumption-entry">
+      <div class="assumption-text">${escapeHtml(a.assumption || '')}</div>
+      <div class="assumption-why">${escapeHtml(a.rationale || '')}</div>
+    </div>`).join('');
+}
+
+function renderRunChangeRequest(task) {
+  // Only while there is a build to change. On a finished run the detail
+  // page still offers it, where re-entering is a deliberate act.
+  const show = RUNNING_STAGES.includes(task.stage) || task.stage === 'error';
+  $('#run-cr-card').classList.toggle('hidden', !show);
+  if (!show) return;
+
+  const btn = $('#run-cr-send');
+  const text = $('#run-cr-text');
+  const err = $('#run-cr-error');
+  err.textContent = '';
+  btn.disabled = false;
+  btn.textContent = 'Send to the running build';
+  btn.onclick = async () => {
+    const value = text.value.trim();
+    if (!value) { err.textContent = 'Describe the change first.'; return; }
+    btn.disabled = true;
+    btn.textContent = 'Sending...';
+    try {
+      await api(`/api/tasks/${task.id}/change-request`, { method: 'POST', body: JSON.stringify({ text: value }) });
+      text.value = '';
+      err.textContent = '';
+    } catch (e) {
+      err.textContent = e.message;
+    }
+    btn.disabled = false;
+    btn.textContent = 'Send to the running build';
+  };
 }
 
 function renderBoard() {
-  // Repos load before tasks do, so the heading has to be refreshed here
-  // too. Safe to call: it never calls back into this function.
   renderBoardRepoName();
+  renderRunView();
 
   const container = $('#project-board');
   container.innerHTML = '';
 
   const all = [...state.tasks.values()];
   const scoped = state.activeRepoId ? all.filter((t) => t.repoId === state.activeRepoId) : all;
-  const sorted = scoped.sort((a, b) => b.updatedAt - a.updatedAt);
+  const focus = focusTask();
+  // The focused run already fills the screen above; repeating it here would
+  // be the same card twice.
+  const rest = scoped.filter((t) => !focus || t.id !== focus.id).sort((a, b) => b.updatedAt - a.updatedAt);
 
-  if (sorted.length === 0) {
+  const running = scoped.filter((t) => RUNNING_STAGES.includes(t.stage)).length;
+  const done = scoped.filter((t) => t.stage === 'done').length;
+  const stuck = scoped.filter((t) => t.stage === 'error' || t.stage === 'blocked').length;
+  $('#board-counts').textContent = scoped.length
+    ? `${running} running · ${done} done · ${stuck} needs attention`
+    : '';
+
+  if (rest.length === 0) {
     const repo = state.repos.find((r) => r.id === state.activeRepoId);
     container.innerHTML = state.repos.length === 0
       ? '<p class="section-subtitle">No repos connected yet — connect one above to start.</p>'
-      : `<p class="section-subtitle">No projects yet for <strong>${escapeHtml(repo ? repo.name : '')}</strong> — start one above.</p>`;
+      : `<p class="section-subtitle">Nothing else for <strong>${escapeHtml(repo ? repo.name : '')}</strong> yet.</p>`;
     return;
   }
 
-  for (const col of BOARD_COLUMNS) {
-    const itemsInColumn = sorted.filter((t) => col.stages.includes(t.stage));
-    const colDiv = document.createElement('div');
-    colDiv.className = `board-column column-${col.key}`;
-    colDiv.innerHTML = `
-      <div class="board-column-header">
-        <span class="board-column-title">${escapeHtml(col.label)}</span>
-        <span class="board-column-count">${itemsInColumn.length}</span>
-      </div>
-      <div class="board-column-cards"></div>
-    `;
-    const cardsEl = colDiv.querySelector('.board-column-cards');
-    for (const task of itemsInColumn) {
-      cardsEl.appendChild(cardHtml(task));
-    }
-    container.appendChild(colDiv);
-  }
+  for (const task of rest) container.appendChild(cardHtml(task));
 }
 
 async function loadTasks() {
@@ -1060,6 +1238,18 @@ function connectEvents() {
         const logEl = $('#detail-log');
         logEl.textContent += data.text;
         logEl.scrollTop = logEl.scrollHeight;
+      }
+      // The run view shows the same stream. Appending here, rather than
+      // waiting for the next whole-task broadcast, is what makes the output
+      // visibly move — a demo's only sign that anything is happening.
+      const focus = focusTask();
+      if (state.currentView === 'dashboard' && focus && focus.id === data.taskId) {
+        const runLog = $('#run-log');
+        if (runLog) {
+          const nearBottom = runLog.scrollHeight - runLog.scrollTop - runLog.clientHeight < 40;
+          runLog.textContent += data.text;
+          if (nearBottom) runLog.scrollTop = runLog.scrollHeight;
+        }
       }
     }
   };

@@ -12,6 +12,7 @@
   <nav class="navbar">
     <img src="https://coditas-brand-assets.web.app/logos/dark.png" alt="Coditas" height="28" onerror="this.style.display='none'">
     <span class="navbar-title">Software Factory</span>
+    <div id="nav-repo" class="nav-repo hidden"><span class="nav-repo-dot"></span><span id="nav-repo-name"></span></div>
     <div class="navbar-links">
       <a href="#" class="nav-link active" data-view="dashboard">Dashboard</a>
       <a href="#" class="nav-link" data-view="settings">Settings</a>
@@ -53,8 +54,66 @@
         </div>
       </div>
 
+      <section id="run-view" class="run-view hidden">
+        <div class="run-hero">
+          <div class="run-hero-main">
+            <div class="run-hero-status">
+              <span class="run-dot"></span>
+              <span id="run-stage">RUNNING</span>
+              <span id="run-mode" class="run-mode-badge hidden">HANDS-OFF</span>
+            </div>
+            <h1 id="run-title" class="run-title"></h1>
+            <div id="run-meta" class="run-meta"></div>
+          </div>
+          <div class="run-hero-side">
+            <div class="run-clock">
+              <div id="run-elapsed" class="run-elapsed">00:00:00</div>
+              <div id="run-phase-elapsed" class="run-clock-label">elapsed</div>
+            </div>
+            <button type="button" id="run-finish" class="btn-warning">Finish now</button>
+          </div>
+        </div>
+
+        <div id="pipeline-strip" class="pipeline-strip"></div>
+
+        <div class="run-grid">
+          <section class="run-output" aria-label="Live output">
+            <div class="run-output-head">
+              <span class="run-output-title">Live output</span>
+              <span id="run-model" class="run-output-model"></span>
+              <span class="run-output-spacer"></span>
+              <span id="run-stream-state" class="run-output-state">streaming</span>
+            </div>
+            <pre id="run-log" class="run-log"></pre>
+          </section>
+
+          <aside class="run-rail">
+            <section class="rail-card">
+              <h2 class="rail-title">Evidence</h2>
+              <dl id="run-evidence" class="evidence-list"></dl>
+              <button type="button" id="run-report" class="btn-secondary rail-btn">Download run report (PDF)</button>
+            </section>
+
+            <section class="rail-card" id="run-assumptions-card">
+              <h2 class="rail-title">Assumptions</h2>
+              <p class="rail-sub">Calls the factory made with nobody in the room.</p>
+              <div id="run-assumptions" class="assumption-log"></div>
+            </section>
+
+            <section class="rail-card rail-card-cr" id="run-cr-card">
+              <h2 class="rail-title">Change request</h2>
+              <p class="rail-sub rail-sub-cr">Applied on top of the work so far. Re-enters at Development — nothing restarts.</p>
+              <textarea id="run-cr-text" rows="2" aria-label="Change request" placeholder="e.g. panels of 3+ must not span lunch"></textarea>
+              <button type="button" id="run-cr-send" class="btn-dark rail-btn">Send to the running build</button>
+              <div id="run-cr-error" class="error"></div>
+            </section>
+          </aside>
+        </div>
+      </section>
+
       <div class="board-head">
-        <h2 class="section-title">Projects<span id="board-repo-name" class="section-title-repo"></span></h2>
+        <h2 class="section-title">Everything else</h2>
+        <span id="board-counts" class="board-counts"></span>
       </div>
       <div id="project-board" class="project-board"></div>
     </section>
