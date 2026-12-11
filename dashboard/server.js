@@ -36,7 +36,6 @@ const MAX_PLAN_REVISIONS = 3;
 const OPENCODE_TIMEOUT_MS = 5 * 60 * 1000;
 const TEST_TIMEOUT_MS = 2 * 60 * 1000;
 const GH_TIMEOUT_MS = 60 * 1000;
-const OPENCODE_BIN_DIR = '/Users/coditas/.opencode/bin';
 const MAX_LOG_LINES = 500;
 
 const AGENT_KEYS = ['businessAnalyst', 'architect', 'development', 'testing', 'codeReview', 'documentation'];
@@ -65,6 +64,9 @@ function loadEnvFile(file) {
   }
 }
 loadEnvFile(ENV_FILE);
+
+// Declared after loadEnvFile so OPENCODE_BIN_DIR can be set in .env.
+const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || '/Users/coditas/.opencode/bin';
 
 if (!process.env.OPENROUTER_API_KEY) {
   console.warn('WARNING: OPENROUTER_API_KEY not set (checked env and ' + ENV_FILE + '). opencode calls will fail.');
