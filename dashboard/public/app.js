@@ -489,6 +489,24 @@ function hhmmss(ms) {
   return `${h}:${m}:${sec}`;
 }
 
+// Short form for a phase: minutes and seconds until it runs past an hour.
+function mmss(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  if (total >= 3600) return hhmmss(ms);
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+// A phase that has started but not finished is measured against now —
+// unless the run itself has stopped, in which case it ended when the run
+// did. Without that cap a task that died mid-phase showed a phase timer
+// still climbing past the run's own total, which is nonsense on its face.
+function phaseElapsed(phase, task) {
+  if (!phase || !phase.startedAt) return null;
+  const runEnded = task && !RUNNING_STAGES.includes(task.stage);
+  const end = phase.completedAt || (runEnded ? task.updatedAt : Date.now());
+  return Math.max(0, end - phase.startedAt);
+}
+
 function renderRunView() {
   const view = $('#run-view');
   const task = focusTask();
@@ -519,7 +537,7 @@ function renderRunView() {
   // point of putting a timer here.
   const endAt = running ? Date.now() : task.updatedAt;
   $('#run-elapsed').textContent = hhmmss(endAt - task.createdAt);
-  $('#run-phase-elapsed').textContent = running ? 'elapsed' : 'total';
+  $('#run-phase-elapsed').textContent = runClockLabel(task);
 
   const finishBtn = $('#run-finish');
   finishBtn.classList.toggle('hidden', !running);
@@ -542,10 +560,14 @@ function renderRunView() {
   if (atBottom) log.scrollTop = log.scrollHeight;
 
   // The PDF is the judge-facing artefact, so it is offered straight from
-  // the run view rather than only from the detail page.
+  // the run view — but only once the run is Done. A report taken from a
+  // half-finished run would show empty test and review sections and read
+  // as a failure rather than as work still in progress.
   const reportBtn = $('#run-report');
-  reportBtn.onclick = () => openReport(task.id);
-  reportBtn.disabled = task.stage === 'queued';
+  const finished = task.stage === 'done';
+  reportBtn.disabled = !finished;
+  reportBtn.textContent = finished ? 'Download run report (PDF)' : 'Report ready when the run is done';
+  reportBtn.onclick = finished ? () => openReport(task.id) : null;
 
   if (runTicker) clearInterval(runTicker);
   if (running) {
@@ -553,8 +575,25 @@ function renderRunView() {
       const t = state.tasks.get(task.id);
       if (!t || !RUNNING_STAGES.includes(t.stage)) { clearInterval(runTicker); runTicker = null; return; }
       $('#run-elapsed').textContent = hhmmss(Date.now() - t.createdAt);
+      $('#run-phase-elapsed').textContent = runClockLabel(t);
+      // The live node carries its own clock, so a phase that has been
+      // going too long is visible on the strip, not just in the hero.
+      const node = $('#pipeline-strip .pipe-active .pipe-time');
+      const active = currentActivePhase(t);
+      if (node && active) node.textContent = mmss(phaseElapsed(active, t) || 0);
     }, 1000);
   }
+}
+
+// The second line under the clock. While a phase is running it names the
+// phase and how long it has been in it — the number that makes a stuck
+// agent obvious while it is happening rather than afterwards.
+function runClockLabel(task) {
+  if (!RUNNING_STAGES.includes(task.stage)) return 'total';
+  const active = currentActivePhase(task);
+  const ms = phaseElapsed(active, task);
+  if (!active || ms === null) return 'elapsed';
+  return `elapsed · ${active.agent || active.name} ${mmss(ms)}`;
 }
 
 function renderPipelineStrip(task) {
@@ -566,9 +605,14 @@ function renderPipelineStrip(task) {
     const detail = phase.status === 'complete' ? 'done'
       : phase.status === 'active' ? (phase.output || 'working...')
       : phase.status;
+    const ms = phaseElapsed(phase, task);
+    const time = ms === null ? '' : mmss(ms);
     div.innerHTML = `
       <div class="pipe-agent">${escapeHtml(phase.agent || phase.name)}</div>
-      <div class="pipe-detail">${escapeHtml(String(detail).slice(0, 60))}</div>
+      <div class="pipe-line">
+        <span class="pipe-detail">${escapeHtml(String(detail).slice(0, 60))}</span>
+        <span class="pipe-time">${escapeHtml(time)}</span>
+      </div>
       ${phase.status === 'active' ? '<div class="pipe-bar"><div class="pipe-bar-fill"></div></div>' : ''}
     `;
     strip.appendChild(div);
@@ -611,10 +655,13 @@ function renderRailAssumptions(task) {
     </div>`).join('');
 }
 
+// Only while the run is still with the Business Analyst or the Architect.
+// Past that the brief has been turned into a plan and the plan into code,
+// so a change is no longer an amendment to what is being decided.
+const CR_STAGES = ['queued', 'businessAnalysis', 'awaiting_clarification', 'architecture', 'awaiting_approval'];
+
 function renderRunChangeRequest(task) {
-  // Only while there is a build to change. On a finished run the detail
-  // page still offers it, where re-entering is a deliberate act.
-  const show = RUNNING_STAGES.includes(task.stage) || task.stage === 'error';
+  const show = CR_STAGES.includes(task.stage);
   $('#run-cr-card').classList.toggle('hidden', !show);
   if (!show) return;
 

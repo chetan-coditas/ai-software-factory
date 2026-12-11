@@ -789,3 +789,32 @@ main { width: 100%; padding: 20px 16px; }
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+
+/* Phase duration sits on the same line as the status, right-aligned, so a
+   phase running long stands out against its neighbours. */
+.pipe-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.pipe-line .pipe-detail { margin-top: 0; min-width: 0; }
+
+.pipe-time {
+  font: 500 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--coditas-grey-1);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.pipe-active .pipe-time { color: var(--coditas-violet); font-weight: 600; }
+.pipe-pending .pipe-time, .pipe-skipped .pipe-time { color: #9b94a8; }
+
+.rail-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+  border-color: var(--coditas-grey-2);
+  color: var(--coditas-grey-1);
+}

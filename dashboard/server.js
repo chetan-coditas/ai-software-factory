@@ -236,7 +236,7 @@ function setPhase(task, name, status) {
   if (!phase) return;
   phase.status = status;
   if (status === 'active' && !phase.startedAt) phase.startedAt = Date.now();
-  if (status === 'complete' || status === 'blocked') phase.completedAt = Date.now();
+  if (status === 'complete' || status === 'blocked' || status === 'skipped') phase.completedAt = Date.now();
   saveTasks();
   broadcastTask(task);
 }
@@ -1205,11 +1205,21 @@ async function runDocumentationPhase(repo, task) {
 
 const repoQueues = new Map();
 
+// A phase left mid-flight when a run dies has no end time, so anything
+// measuring it goes on counting for ever. Close it at the moment the run
+// stopped.
+function closeOpenPhases(task) {
+  for (const phase of task.phases || []) {
+    if (phase.status === 'active' && !phase.completedAt) phase.completedAt = Date.now();
+  }
+}
+
 function enqueueTask(task) {
   const prev = repoQueues.get(task.repoId) || Promise.resolve();
   const next = prev.then(() => runTask(task)).catch((e) => {
     task.stage = 'error';
     task.error = String((e && e.message) || e);
+    closeOpenPhases(task);
     appendLog(task, 'error', task.error);
     saveTasks();
     broadcastTask(task);
@@ -1244,7 +1254,12 @@ async function finishEarly(repo, task) {
   // on a project that says Done.
   let reached = false;
   for (const phase of task.phases || []) {
-    if (phase.status === 'active') { phase.status = 'skipped'; reached = true; continue; }
+    if (phase.status === 'active') {
+      phase.status = 'skipped';
+      phase.completedAt = Date.now();
+      reached = true;
+      continue;
+    }
     if (reached && phase.status === 'pending') phase.status = 'skipped';
     if (phase.status === 'complete') continue;
     if (!reached && phase.status === 'pending') phase.status = 'skipped';
