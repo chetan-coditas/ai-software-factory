@@ -3,62 +3,120 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SF Dashboard</title>
+<title>Software Factory — Coditas</title>
+<link rel="icon" href="https://coditas-brand-assets.web.app/logos/safi-gradient-transparent.png" type="image/png">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Urbanist:wght@600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <header class="topbar">
-    <h1>Software Factory</h1>
-    <span class="subtitle">local · auto-advancing pipeline</span>
-  </header>
+  <nav class="navbar">
+    <img src="https://coditas-brand-assets.web.app/logos/dark.png" alt="Coditas" height="28" onerror="this.style.display='none'">
+    <span class="navbar-title">Software Factory</span>
+    <div class="navbar-links">
+      <a href="#" class="nav-link active" data-view="dashboard">Dashboard</a>
+      <a href="#" class="nav-link" data-view="settings">Settings</a>
+    </div>
+  </nav>
 
   <main>
-    <section class="panel" id="repos-panel">
-      <h2>Connected repos</h2>
-      <form id="repo-form" class="inline-form">
-        <input type="text" id="repo-path" placeholder="e.g. /Users/you/projects/my-app" required />
-        <input type="text" id="repo-name" placeholder="nickname (optional), e.g. my-app" />
-        <button type="submit">Connect</button>
-      </form>
-      <div id="repo-error" class="error"></div>
-      <ul id="repo-list" class="repo-list"></ul>
+    <section id="view-dashboard" class="view">
+      <div class="panel-row">
+        <div class="panel" id="repos-panel">
+          <h2 class="panel-title">Connected Repositories</h2>
+          <form id="repo-form" class="inline-form">
+            <input type="text" id="repo-path" placeholder="e.g. /Users/you/projects/my-app" required />
+            <button type="button" id="browse-folder-btn" class="btn-secondary">Browse...</button>
+            <input type="text" id="repo-name" placeholder="nickname (optional), e.g. my-app" />
+            <button type="submit" class="btn-primary">Connect</button>
+          </form>
+          <div id="repo-error" class="error"></div>
+          <ul id="repo-list" class="repo-list"></ul>
+        </div>
+
+        <div class="panel" id="new-project-panel">
+          <h2 class="panel-title">New Project</h2>
+          <form id="task-form" class="inline-form stacked">
+            <select id="task-repo" required></select>
+            <textarea id="task-problem" placeholder="Describe what to build or fix, e.g.: Add a function parse_date(s) to utils.py that parses &quot;YYYY-MM-DD&quot; strings into date objects and raises ValueError on invalid input, with unit tests for valid and invalid cases." rows="3" required></textarea>
+            <button type="submit" class="btn-cta">Start Project</button>
+          </form>
+          <div id="task-error" class="error"></div>
+        </div>
+      </div>
+
+      <h2 class="section-title">Projects</h2>
+      <div id="project-board" class="project-board"></div>
     </section>
 
-    <section class="panel" id="task-panel">
-      <h2>New task</h2>
-      <form id="task-form" class="inline-form stacked">
-        <select id="task-repo" required></select>
-        <textarea id="task-problem" placeholder="Describe what to build or fix, e.g.: Add a function parse_date(s) to utils.py that parses &quot;YYYY-MM-DD&quot; strings into date objects and raises ValueError on invalid input, with unit tests for valid and invalid cases." rows="3" required></textarea>
-        <button type="submit">Run through factory</button>
-      </form>
-      <div id="task-error" class="error"></div>
+    <section id="view-detail" class="view hidden">
+      <button class="btn-secondary back-btn" id="back-to-dashboard">&larr; Back to Dashboard</button>
+      <h1 id="detail-title"></h1>
+      <div id="detail-meta" class="detail-meta"></div>
+
+      <div id="clarification-box" class="action-box hidden">
+        <h3>Business Analyst has a question</h3>
+        <p id="clarification-question" class="action-box-question"></p>
+        <textarea id="clarification-answer" rows="2" placeholder="Your answer..."></textarea>
+        <button id="submit-answer" class="btn-primary">Submit Answer</button>
+      </div>
+
+      <div id="approval-box" class="action-box hidden">
+        <h3>Plan Approval Required</h3>
+        <div id="approval-plan" class="approval-plan"></div>
+        <textarea id="approval-feedback" rows="2" placeholder="Feedback (only needed if requesting changes)..."></textarea>
+        <div class="approval-actions">
+          <button id="approve-plan" class="btn-primary">Approve</button>
+          <button id="reject-plan" class="btn-secondary">Request Changes</button>
+        </div>
+      </div>
+
+      <h3 class="subsection-title">Phases</h3>
+      <div id="phase-timeline" class="phase-timeline"></div>
+
+      <div id="done-box" class="action-box done-box hidden">
+        <h3>Project Complete</h3>
+        <a id="view-report-link" class="btn-cta" href="#">View Full Report</a>
+      </div>
+
+      <h3 class="subsection-title">Decision Log</h3>
+      <div id="detail-decisions" class="decision-log"></div>
+
+      <h3 class="subsection-title">Live Log</h3>
+      <pre id="detail-log"></pre>
+
+      <div id="detail-pr" class="pr-actions"></div>
     </section>
 
-    <section class="board">
-      <div class="column" data-stage="queued"><h3>Queued</h3><div class="cards"></div></div>
-      <div class="column" data-stage="plan"><h3>Plan</h3><div class="cards"></div></div>
-      <div class="column" data-stage="coding"><h3>Coding</h3><div class="cards"></div></div>
-      <div class="column" data-stage="testing"><h3>Testing</h3><div class="cards"></div></div>
-      <div class="column" data-stage="review"><h3>Review</h3><div class="cards"></div></div>
-      <div class="column" data-stage="done"><h3>Done</h3><div class="cards"></div></div>
-      <div class="column" data-stage="blocked"><h3>Blocked</h3><div class="cards"></div></div>
-      <div class="column" data-stage="error"><h3>Error</h3><div class="cards"></div></div>
+    <section id="view-settings" class="view hidden">
+      <h1>Settings</h1>
+      <h2 class="section-title">Agent Models</h2>
+      <p class="section-subtitle">Each agent can use a different AI model. Free models are used by default — selecting a paid model will show a cost warning before saving.</p>
+      <div id="agent-config-list" class="agent-config-list"></div>
+      <div id="agent-config-error" class="error"></div>
+    </section>
+
+    <section id="view-report" class="view hidden">
+      <button class="btn-secondary back-btn" id="back-from-report">&larr; Back to Project</button>
+      <div class="report-header">
+        <h1>Project Report</h1>
+        <a id="download-pdf-link" class="btn-cta" href="#" download>Download PDF</a>
+      </div>
+      <div id="report-content" class="report-content"></div>
     </section>
   </main>
 
-  <div id="detail-overlay" class="overlay hidden">
-    <div class="detail-panel">
-      <button id="detail-close" class="close-btn">&times;</button>
-      <h2 id="detail-title"></h2>
-      <div id="detail-meta"></div>
-      <div id="detail-plan"></div>
-      <h3>Decision log</h3>
-      <div id="detail-decisions" class="decision-log"></div>
-      <h3>Log</h3>
-      <pre id="detail-log"></pre>
-      <div id="detail-test"></div>
-      <div id="detail-review"></div>
-      <div id="detail-pr" class="pr-actions"></div>
+  <div id="folder-browser-overlay" class="overlay hidden">
+    <div class="folder-browser">
+      <div class="folder-browser-header">
+        <h3>Select a folder</h3>
+        <button class="close-btn" id="folder-browser-close">&times;</button>
+      </div>
+      <div class="folder-browser-path" id="folder-browser-path"></div>
+      <div class="folder-browser-list" id="folder-browser-list"></div>
+      <div class="folder-browser-actions">
+        <button class="btn-secondary" id="folder-browser-cancel">Cancel</button>
+        <button class="btn-primary" id="folder-browser-select">Select This Folder</button>
+      </div>
     </div>
   </div>
 

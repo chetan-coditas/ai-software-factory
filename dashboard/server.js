@@ -3,29 +3,51 @@ const { spawn, execSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const https = require('https');
+const os = require('os');
+const PDFDocument = require('pdfkit');
 
 const ROOT = __dirname;
 const WORKSPACE_ROOT = path.join(ROOT, '..');
 const DATA_DIR = path.join(ROOT, 'data');
 const REPOS_FILE = path.join(DATA_DIR, 'repos.json');
 const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
+const AGENTS_FILE = path.join(DATA_DIR, 'agent-models.json');
 const ENV_FILE = path.join(WORKSPACE_ROOT, '.env');
 
-const PRIMARY_MODEL = 'openrouter/particle-ai/particle-1:free';
-const FALLBACK_MODEL = 'openrouter/meta/muse-ember-1.1:free';
+// particle-ai/particle-1:free was pulled from OpenRouter's free tier entirely
+// (not a rate limit — a permanent "paid version is available now" message)
+// on 2026-12-10, confirmed live against /api/v1/models. Swapped default to
+// the model that had already proven reliable across many real runs this
+// session, and picked a fallback explicitly built for coding agents.
+const DEFAULT_AGENT_MODEL = 'openrouter/meta/muse-ember-1.1:free';
+const FALLBACK_MODEL = 'openrouter/recursive/flint-v1.1:free';
 const RATE_LIMIT_PATTERNS = [
   /rate-?limited/i,
   /rate limit exceeded/i,
   /free-models-per-day/i,
   /no endpoints found that support tool use/i,
+  /unavailable for free/i,
 ];
 const MAX_TEST_RETRIES = 2;
 const MAX_REVIEW_RETRIES = 1;
+const MAX_CLARIFICATION_ROUNDS = 3;
+const MAX_PLAN_REVISIONS = 3;
 const OPENCODE_TIMEOUT_MS = 5 * 60 * 1000;
 const TEST_TIMEOUT_MS = 2 * 60 * 1000;
 const GH_TIMEOUT_MS = 60 * 1000;
 const OPENCODE_BIN_DIR = '/Users/coditas/.opencode/bin';
 const MAX_LOG_LINES = 500;
+
+const AGENT_KEYS = ['businessAnalyst', 'architect', 'development', 'testing', 'codeReview', 'documentation'];
+const AGENT_LABELS = {
+  businessAnalyst: 'Business Analyst',
+  architect: 'Architect',
+  development: 'Development',
+  testing: 'Testing',
+  codeReview: 'Code Review',
+  documentation: 'Documentation',
+};
 
 // ---------- env ----------
 
@@ -66,9 +88,16 @@ function saveJson(file, data) {
 
 let repos = loadJson(REPOS_FILE, []);
 let tasks = loadJson(TASKS_FILE, []);
+// Merge with defaults so adding a new agent key later doesn't break an
+// existing saved config file missing that key.
+let agentModels = Object.assign(
+  Object.fromEntries(AGENT_KEYS.map((k) => [k, DEFAULT_AGENT_MODEL])),
+  loadJson(AGENTS_FILE, {})
+);
 
 function saveRepos() { saveJson(REPOS_FILE, repos); }
 function saveTasks() { saveJson(TASKS_FILE, tasks); }
+function saveAgentModels() { saveJson(AGENTS_FILE, agentModels); }
 
 // ---------- SSE ----------
 
@@ -120,6 +149,59 @@ function recordDecision(task, stage, decision, rationale) {
   broadcastTask(task);
 }
 
+// ---------- phase tracking ----------
+
+function initPhases(task) {
+  task.phases = AGENT_KEYS.map((key) => ({
+    name: key,
+    agent: AGENT_LABELS[key],
+    model: agentModels[key] || DEFAULT_AGENT_MODEL,
+    status: 'pending',
+    startedAt: null,
+    completedAt: null,
+    output: null,
+  }));
+}
+
+function getPhase(task, name) {
+  return (task.phases || []).find((p) => p.name === name);
+}
+
+function setPhase(task, name, status) {
+  const phase = getPhase(task, name);
+  if (!phase) return;
+  phase.status = status;
+  if (status === 'active' && !phase.startedAt) phase.startedAt = Date.now();
+  if (status === 'complete' || status === 'blocked') phase.completedAt = Date.now();
+  saveTasks();
+  broadcastTask(task);
+}
+
+function setPhaseOutput(task, name, output) {
+  const phase = getPhase(task, name);
+  if (!phase) return;
+  phase.output = output;
+  saveTasks();
+}
+
+// ---------- pause / resume (clarification + plan approval) ----------
+
+const pendingResolvers = new Map();
+
+function waitForResume(taskId) {
+  return new Promise((resolve) => {
+    pendingResolvers.set(taskId, resolve);
+  });
+}
+
+function resumeTask(taskId, payload) {
+  const resolve = pendingResolvers.get(taskId);
+  if (!resolve) return false;
+  pendingResolvers.delete(taskId);
+  resolve(payload);
+  return true;
+}
+
 // ---------- git helpers ----------
 
 function git(repoPath, args) {
@@ -128,6 +210,29 @@ function git(repoPath, args) {
 
 function isGitRepo(repoPath) {
   return fs.existsSync(path.join(repoPath, '.git'));
+}
+
+// Determine the repo's REAL default branch — never just "whatever happens
+// to be checked out right now". That used to be the fallback, and it broke
+// for real: if a connected repo is reconnected while sitting on a leftover
+// task branch from a prior run, the wrong branch got permanently stored as
+// defaultBranch, and every future task on that repo branched from a
+// dead-end branch instead of main.
+function detectDefaultBranch(repoPath) {
+  try {
+    const ref = git(repoPath, 'symbolic-ref refs/remotes/origin/HEAD').trim();
+    return ref.split('/').pop();
+  } catch (e) {
+    // Not cached locally — ask the remote directly.
+  }
+  try {
+    const out = git(repoPath, 'ls-remote --symref origin HEAD');
+    const match = /ref: refs\/heads\/(\S+)\s+HEAD/.exec(out);
+    if (match) return match[1];
+  } catch (e) {
+    // No remote at all (or unreachable) — fall through.
+  }
+  return git(repoPath, 'rev-parse --abbrev-ref HEAD').trim();
 }
 
 function slugify(text) {
@@ -168,11 +273,10 @@ function diffAgainstBase(repoPath, baseBranch) {
 }
 
 // ---------- push / PR / merge ----------
-// Deliberately NOT part of the auto-advancing pipeline. Each of these only
-// runs when a human clicks the corresponding button in the dashboard UI —
-// pushing and merging are visible/hard-to-reverse actions on a shared
-// branch, so each instance gets its own explicit human trigger rather than
-// a standing automated policy.
+// Fully automatic — fires right after a project reaches Done, no human
+// click. This was a later, explicit change from an original manual-gate
+// design; see PLAN.md for the full reasoning. Manual endpoints remain below
+// as a fallback for when the automatic attempt fails (e.g. no remote yet).
 
 function hasRemote(repoPath) {
   try {
@@ -184,12 +288,7 @@ function hasRemote(repoPath) {
 
 // Optional per-process credential override — lets `gh`/`git push` operate as
 // a DIFFERENT GitHub account than whatever `gh auth status` shows as active
-// on this machine, without ever touching that global/keyring state. Only
-// applied for the single repo this was introduced for
-// (chetan-coditas/ai-software-factory_cg); if you connect a repo under a
-// different account later, this same single override would need to become
-// per-repo rather than global — known limitation, not yet needed with one
-// repo in play.
+// on this machine, without ever touching that global/keyring state.
 function githubTokenOverride() {
   return process.env.GITHUB_PAT_OVERRIDE || null;
 }
@@ -220,8 +319,6 @@ function pushBranch(repoPath, branch) {
     const token = githubTokenOverride();
     const args = ['push', '-u', 'origin', branch];
     if (token) {
-      // Passed as a one-off `-c` config override on this single invocation —
-      // never written to .git/config or any other file on disk.
       const basicAuth = Buffer.from(`${token}:x-oauth-basic`).toString('base64');
       args.unshift('-c', `http.extraheader=AUTHORIZATION: basic ${basicAuth}`);
     }
@@ -263,6 +360,84 @@ async function mergePullRequest(repoPath, prNumber) {
   return result.stdout;
 }
 
+async function pushAndCreatePR(repo, task) {
+  if (task.prUrl) return;
+  if (!hasRemote(repo.path)) {
+    throw new Error('This repo has no git remote configured — nothing to push to.');
+  }
+  appendLog(task, task.stage, `\n[factory] Pushing ${task.branch} to origin...\n`);
+  await pushBranch(repo.path, task.branch);
+
+  const title = `SF: ${task.problemStatement.slice(0, 72)}`;
+  const body = [
+    `Problem statement:\n${task.problemStatement}`,
+    '',
+    `Review verdict: ${task.reviewResult ? task.reviewResult.verdict : 'N/A'}`,
+    task.testResult && !task.testResult.skipped ? `Tests: \`${task.testResult.command}\` exit ${task.testResult.code}` : 'Tests: skipped (no test command detected)',
+    '',
+    '_Opened by the local Software Factory dashboard._',
+  ].join('\n');
+
+  appendLog(task, task.stage, `[factory] Creating PR (base: ${task.baseBranch})...\n`);
+  try {
+    const pr = await createPullRequest(repo.path, task.branch, task.baseBranch, title, body);
+    task.prUrl = pr.url;
+    task.prNumber = pr.number;
+    task.prStatus = 'open';
+    appendLog(task, task.stage, `[factory] PR opened: ${pr.url}\n`);
+    saveTasks();
+    broadcastTask(task);
+  } catch (e) {
+    const message = String((e && e.message) || e);
+    appendLog(task, task.stage, `[factory] PR creation failed: ${message}\n`);
+    task.prError = message;
+    saveTasks();
+    broadcastTask(task);
+    throw e;
+  }
+}
+
+// After a merge, the local base branch (e.g. main) is NOT automatically
+// fast-forwarded — only the branch actually checked out would be, and we're
+// still on the task branch at this point. Without this, the NEXT task
+// branches off stale content, which guarantees real conflicts given every
+// task's plan file lives in the repo root.
+function syncLocalBranch(repoPath, branch) {
+  return new Promise((resolve) => {
+    const token = githubTokenOverride();
+    const args = ['fetch'];
+    if (token) {
+      const basicAuth = Buffer.from(`${token}:x-oauth-basic`).toString('base64');
+      args.push('-c', `http.extraheader=AUTHORIZATION: basic ${basicAuth}`);
+    }
+    args.push('origin', `${branch}:${branch}`);
+    const child = spawn('git', args, { cwd: repoPath, env: buildEnv() });
+    child.on('close', () => resolve());
+    child.on('error', () => resolve());
+  });
+}
+
+async function mergeExistingPR(repo, task) {
+  if (!task.prNumber) throw new Error('No PR exists for this task yet');
+  if (task.prStatus === 'merged') return;
+  appendLog(task, task.stage, `\n[factory] Merging PR #${task.prNumber}...\n`);
+  try {
+    await mergePullRequest(repo.path, task.prNumber);
+    task.prStatus = 'merged';
+    appendLog(task, task.stage, `[factory] Merged.\n`);
+    await syncLocalBranch(repo.path, task.baseBranch);
+    saveTasks();
+    broadcastTask(task);
+  } catch (e) {
+    const message = String((e && e.message) || e);
+    appendLog(task, task.stage, `[factory] Merge failed: ${message}\n`);
+    task.prError = message;
+    saveTasks();
+    broadcastTask(task);
+    throw e;
+  }
+}
+
 // ---------- test detection ----------
 
 function detectTestCommand(repoPath) {
@@ -287,7 +462,6 @@ function detectTestCommand(repoPath) {
         return 'python3 -m unittest discover';
       }
     }
-    // fallback: any test_*.py / *_test.py in repo root
     const entries = fs.readdirSync(repoPath);
     if (entries.some((f) => /^test_.*\.py$/.test(f) || /_test\.py$/.test(f))) {
       return 'python3 -m unittest discover';
@@ -318,7 +492,7 @@ function runShellCommand(cwd, command, timeoutMs) {
   });
 }
 
-// ---------- opencode runner (with automatic free-model fallback) ----------
+// ---------- opencode runner (per-agent model + automatic free-model fallback) ----------
 
 function buildEnv() {
   return {
@@ -327,9 +501,21 @@ function buildEnv() {
   };
 }
 
-function runOpenCode(repoPath, prompt, task) {
+function truncate(text, max) {
+  if (!text) return text;
+  return text.length > max ? text.slice(0, max) + '\n...[truncated]' : text;
+}
+
+// phaseKey selects which agent's configured model to use (from
+// agentModels). Fallback swap is tracked PER PHASE on the task
+// (task.phaseModelUsed[phaseKey]) — if the Testing agent's model gets
+// rate-limited, only Testing's calls swap to fallback; a different phase
+// with a different configured model is unaffected.
+function runOpenCode(repoPath, prompt, task, phaseKey) {
   return new Promise((resolve, reject) => {
-    const model = task.modelUsed || PRIMARY_MODEL;
+    const configuredModel = agentModels[phaseKey] || DEFAULT_AGENT_MODEL;
+    task.phaseModelUsed = task.phaseModelUsed || {};
+    const model = task.phaseModelUsed[phaseKey] || configuredModel;
     const child = spawn(path.join(OPENCODE_BIN_DIR, 'opencode'), ['run', '-m', model, '--auto', '--dir', repoPath, prompt], {
       cwd: repoPath,
       env: buildEnv(),
@@ -357,12 +543,14 @@ function runOpenCode(repoPath, prompt, task) {
       clearTimeout(timer);
       const combined = out + err;
       const rateLimited = RATE_LIMIT_PATTERNS.some((p) => p.test(combined));
-      if (code !== 0 && rateLimited && model === PRIMARY_MODEL) {
-        appendLog(task, task.stage, `\n[factory] Primary model rate-limited — retrying with fallback ${FALLBACK_MODEL}\n`);
-        task.modelUsed = FALLBACK_MODEL;
+      if (code !== 0 && rateLimited && model === configuredModel) {
+        appendLog(task, task.stage, `\n[factory] ${AGENT_LABELS[phaseKey] || phaseKey}'s model rate-limited — retrying with fallback ${FALLBACK_MODEL}\n`);
+        task.phaseModelUsed[phaseKey] = FALLBACK_MODEL;
         task.modelSwaps = (task.modelSwaps || 0) + 1;
+        const phase = getPhase(task, phaseKey);
+        if (phase) phase.model = FALLBACK_MODEL;
         saveTasks();
-        resolve(runOpenCode(repoPath, prompt, task));
+        resolve(runOpenCode(repoPath, prompt, task, phaseKey));
         return;
       }
       if (code !== 0) {
@@ -374,44 +562,65 @@ function runOpenCode(repoPath, prompt, task) {
   });
 }
 
-function truncate(text, max) {
-  if (!text) return text;
-  return text.length > max ? text.slice(0, max) + '\n...[truncated]' : text;
-}
-
 // ---------- prompt builders ----------
 
-function buildPlanPrompt(problemStatement) {
+function buildBusinessAnalystPrompt(problemStatement, clarifications, mustFinishNow) {
+  const transcript = clarifications.length
+    ? clarifications.map((c, i) => `Q${i + 1}: ${c.question}\nA${i + 1}: ${c.answer}`).join('\n\n')
+    : '(none yet)';
+  const instruction = mustFinishNow
+    ? 'You must NOT ask another question now. Write the final requirements document using your best judgement for anything still unclear, explicitly listing any assumptions you made. End with the line REQUIREMENTS_READY on its own.'
+    : 'If one genuinely important piece of information is missing or ambiguous, ask EXACTLY ONE short, specific clarifying question and output NOTHING else, in exactly this format (one line, no other text):\nQUESTION: <your question>\n\nOtherwise, if you already have enough information, write the full requirements document (restated problem, features, acceptance criteria) and end with the line REQUIREMENTS_READY on its own.';
+  return [
+    'You are the Business Analyst in a software factory pipeline.',
+    'Your job: understand the requirement, identify real gaps, and produce clear requirement documentation.',
+    'Ask only when truly necessary — do not interrupt for anything you could reasonably assume. Never ask more than one question at a time.',
+    instruction,
+    '',
+    'Original problem statement:',
+    problemStatement,
+    '',
+    'Clarification history so far:',
+    transcript,
+  ].join('\n');
+}
+
+function buildArchitectPrompt(problemStatement, requirementsDoc, planFileName, feedback) {
+  const revisionNote = feedback
+    ? `\nThe human reviewer requested changes to your previous plan: "${feedback}". Revise the plan accordingly.\n`
+    : '';
   return [
     'You are the Architect in a software factory pipeline. Do NOT write any implementation code yet.',
-    'Restate the problem statement in your own words, list explicit requirements, list constraints, and list any open questions or ambiguities (write "None." if genuinely none — do not invent questions that do not exist).',
-    'Propose one implementation approach and name the riskiest part of the problem.',
-    'Write all of this to a new file called SF_PLAN.md in the repository root (create it; do not touch any other file).',
+    'Based on the requirements below, write a technical design: component/file-level approach, technology choices if relevant, and an implementation plan. List constraints and the riskiest part of the problem.',
+    revisionNote,
+    `Write all of this to a new file called ${planFileName} in the repository root (create it; do not touch any other file).`,
     'End your response with exactly two lines, in this exact format:',
     'APPROACH: <one-sentence summary of the chosen approach>',
     'RISK: <one-sentence summary of the riskiest part, or "None." if genuinely none>',
     '',
-    'Problem statement:',
+    'Original problem statement:',
     problemStatement,
+    '',
+    'Requirements (from the Business Analyst):',
+    truncate(requirementsDoc || '(none)', 3000),
   ].join('\n');
 }
 
-function buildCodingPrompt(problemStatement, planText) {
+function buildDevelopmentPrompt(problemStatement, planText) {
   return [
-    'You are the Developer in a software factory pipeline. Implement the following problem statement in this repository.',
-    'A plan was already written to SF_PLAN.md in this repo by the Architect — read it first and follow its chosen approach.',
-    'Make the smallest reasonable set of changes to satisfy it, including tests if the repo has a test setup.',
-    'Do not add features or files beyond what the problem statement requires.',
+    'You are the Development agent in a software factory pipeline. Implement the following problem statement in this repository.',
+    'A plan was already written by the Architect — read it first and follow its chosen approach.',
+    'Make the smallest reasonable set of changes to satisfy it. Do not add features or files beyond what the problem statement requires.',
     '',
     'Problem statement:',
     problemStatement,
     '',
-    'Plan (SF_PLAN.md):',
+    'Architecture plan:',
     truncate(planText || '(no plan available)', 2000),
   ].join('\n');
 }
 
-function buildFixPrompt(problemStatement, failureOutput) {
+function buildDevelopmentFixPrompt(problemStatement, failureOutput) {
   return [
     'The previous implementation attempt for this problem statement failed its tests. Fix it.',
     '',
@@ -425,10 +634,20 @@ function buildFixPrompt(problemStatement, failureOutput) {
   ].join('\n');
 }
 
-function buildReviewPrompt(problemStatement, diff) {
+function buildTestingAgentPrompt(problemStatement) {
   return [
-    'You are the QA reviewer in a software factory pipeline. Review the following diff against the problem statement.',
-    'Check for: stub/placeholder code, missing error handling at I/O boundaries, hardcoded secrets, and whether the diff actually satisfies the problem statement.',
+    'You are the Testing agent in a software factory pipeline. Do not change implementation code.',
+    'Review the implementation already in this repository against the problem statement. Ensure test cases exist that cover the happy path and realistic edge cases. Add or extend test files only if real coverage gaps exist — do not pad with redundant tests.',
+    '',
+    'Problem statement:',
+    problemStatement,
+  ].join('\n');
+}
+
+function buildCodeReviewPrompt(problemStatement, diff) {
+  return [
+    'You are the Code Review agent in a software factory pipeline. Review the following diff against the problem statement.',
+    'Check for: stub/placeholder code, missing error handling at I/O boundaries, hardcoded secrets, coding-standard issues, and whether the diff actually satisfies the problem statement.',
     'End your response with exactly one line, either "VERDICT: CLEAN" or "VERDICT: ISSUES", summarizing your overall finding.',
     '',
     'Problem statement:',
@@ -439,9 +658,9 @@ function buildReviewPrompt(problemStatement, diff) {
   ].join('\n');
 }
 
-function buildReviewFixPrompt(problemStatement, reviewFindings) {
+function buildCodeReviewFixPrompt(problemStatement, reviewFindings) {
   return [
-    'The QA reviewer flagged issues with the previous implementation. Address them.',
+    'The Code Review agent flagged issues with the previous implementation. Address them.',
     '',
     'Problem statement:',
     problemStatement,
@@ -453,7 +672,275 @@ function buildReviewFixPrompt(problemStatement, reviewFindings) {
   ].join('\n');
 }
 
-// ---------- pipeline ----------
+function buildDocumentationPrompt(task) {
+  return [
+    'You are the Documentation agent in a software factory pipeline. Do not write or change any code.',
+    'Using everything below, write a clear, human-readable summary covering what was built, the approach taken, how it was tested, and the code review outcome. Write for both technical and non-technical readers. Keep it to a few short paragraphs plus a short bullet list of key decisions — do not repeat raw logs verbatim.',
+    '',
+    'Original problem statement:',
+    task.problemStatement,
+    '',
+    'Requirements (Business Analyst):',
+    truncate(task.requirementsDoc || '(none)', 2000),
+    '',
+    'Architecture & plan:',
+    truncate(task.planResult ? task.planResult.raw : '(none)', 2000),
+    '',
+    'Test result:',
+    task.testResult ? (task.testResult.skipped ? 'Skipped (no test command detected)' : `${task.testResult.command} — exit ${task.testResult.code}`) : '(none)',
+    '',
+    'Code review verdict:',
+    task.reviewResult ? task.reviewResult.verdict : '(none)',
+  ].join('\n');
+}
+
+// ---------- pipeline: 6 phases ----------
+
+async function runBusinessAnalystPhase(repo, task) {
+  setPhase(task, 'businessAnalyst', 'active');
+  task.clarifications = task.clarifications || [];
+
+  // Resuming into a pause that was already active when the server
+  // restarted — the in-memory Promise waiting for the human's answer died
+  // with the old process, but the persisted question is still here. Skip
+  // straight back to waiting instead of re-asking the LLM.
+  if (task.stage === 'awaiting_clarification' && task.pendingQuestion) {
+    appendLog(task, 'businessAnalysis', '\n[factory] Resumed after a server restart — still waiting on your answer.\n');
+    const question = task.pendingQuestion;
+    const answer = await waitForResume(task.id);
+    task.clarifications.push({ question, answer, ts: Date.now() });
+    task.pendingQuestion = null;
+    saveTasks();
+  }
+  setStage(task, 'businessAnalysis');
+
+  while (true) {
+    const mustFinishNow = task.clarifications.length >= MAX_CLARIFICATION_ROUNDS;
+    const result = await runOpenCode(repo.path, buildBusinessAnalystPrompt(task.problemStatement, task.clarifications, mustFinishNow), task, 'businessAnalyst');
+    const text = result.text || '';
+    const questionMatch = /QUESTION:\s*(.+)/i.exec(text);
+
+    if (questionMatch && !mustFinishNow) {
+      const question = questionMatch[1].trim();
+      task.pendingQuestion = question;
+      setStage(task, 'awaiting_clarification');
+      recordDecision(task, 'businessAnalysis', 'Asked clarifying question', question);
+      const answer = await waitForResume(task.id);
+      task.clarifications.push({ question, answer, ts: Date.now() });
+      task.pendingQuestion = null;
+      setStage(task, 'businessAnalysis');
+      saveTasks();
+      continue;
+    }
+
+    task.requirementsDoc = truncate(text, 4000);
+    setPhaseOutput(task, 'businessAnalyst', task.requirementsDoc);
+    setPhase(task, 'businessAnalyst', 'complete');
+    recordDecision(task, 'businessAnalysis', 'Requirements documented', truncate(text, 300));
+    return;
+  }
+}
+
+async function runArchitectPhase(repo, task) {
+  setPhase(task, 'architect', 'active');
+  const planFileName = `SF_PLAN_${task.slug}.md`;
+
+  // Resuming into a pause that was already active when the server
+  // restarted — same reasoning as the Business Analyst phase above: the
+  // plan is already drafted and persisted, skip straight back to waiting
+  // for the approval decision instead of redrafting.
+  if (task.stage === 'awaiting_approval' && task.planApproval && task.planApproval.status === 'pending') {
+    appendLog(task, 'architecture', '\n[factory] Resumed after a server restart — still waiting on plan approval.\n');
+    const decision = await waitForResume(task.id);
+    if (decision.approved) {
+      task.planApproval.status = 'approved';
+      recordDecision(task, 'architecture', 'Plan approved', 'Human reviewer approved the plan.');
+      setPhase(task, 'architect', 'complete');
+      setStage(task, 'architecture');
+      return;
+    }
+    task.planApproval.round++;
+    task.planApproval.feedback = decision.feedback || '(no feedback given)';
+    recordDecision(task, 'architecture', 'Changes requested', task.planApproval.feedback);
+    if (task.planApproval.round >= MAX_PLAN_REVISIONS) {
+      task.planApproval.status = 'approved';
+      recordDecision(task, 'architecture', 'Proceeding after max revisions', `${MAX_PLAN_REVISIONS} revision round(s) reached — proceeding with the latest plan.`);
+      setPhase(task, 'architect', 'complete');
+      setStage(task, 'architecture');
+      return;
+    }
+  } else {
+    task.planApproval = task.planApproval || { status: 'pending', round: 0, feedback: null, requirementsDoc: task.requirementsDoc };
+  }
+  setStage(task, 'architecture');
+
+  while (true) {
+    const feedback = task.planApproval.round > 0 ? task.planApproval.feedback : null;
+    const result = await runOpenCode(repo.path, buildArchitectPrompt(task.problemStatement, task.requirementsDoc, planFileName, feedback), task, 'architect');
+    commitIfChanges(repo.path, `SF: ${task.slug} - plan (round ${task.planApproval.round + 1})`);
+    const approachMatch = /APPROACH:\s*(.*)/i.exec(result.text || '');
+    const riskMatch = /RISK:\s*(.*)/i.exec(result.text || '');
+    task.planResult = {
+      raw: truncate(result.text || '', 4000),
+      approach: approachMatch ? approachMatch[1].trim() : null,
+      risk: riskMatch ? riskMatch[1].trim() : null,
+    };
+    task.planApproval.architectureDoc = task.planResult.raw;
+    setPhaseOutput(task, 'architect', task.planResult.raw);
+    saveTasks();
+    recordDecision(task, 'architecture', `Plan drafted (round ${task.planApproval.round + 1})`, task.planResult.approach || '(no APPROACH line parsed)');
+
+    setStage(task, 'awaiting_approval');
+    const decision = await waitForResume(task.id);
+
+    if (decision.approved) {
+      task.planApproval.status = 'approved';
+      recordDecision(task, 'architecture', 'Plan approved', 'Human reviewer approved the plan.');
+      setPhase(task, 'architect', 'complete');
+      setStage(task, 'architecture');
+      return;
+    }
+
+    task.planApproval.round++;
+    task.planApproval.feedback = decision.feedback || '(no feedback given)';
+    recordDecision(task, 'architecture', 'Changes requested', task.planApproval.feedback);
+
+    if (task.planApproval.round >= MAX_PLAN_REVISIONS) {
+      task.planApproval.status = 'approved';
+      recordDecision(task, 'architecture', 'Proceeding after max revisions', `${MAX_PLAN_REVISIONS} revision round(s) reached — proceeding with the latest plan.`);
+      setPhase(task, 'architect', 'complete');
+      setStage(task, 'architecture');
+      return;
+    }
+    setStage(task, 'architecture');
+  }
+}
+
+async function runDevelopmentPhase(repo, task) {
+  setStage(task, 'development');
+  setPhase(task, 'development', 'active');
+  const result = await runOpenCode(repo.path, buildDevelopmentPrompt(task.problemStatement, task.planResult ? task.planResult.raw : null), task, 'development');
+  commitIfChanges(repo.path, `SF: ${task.slug} - implement`);
+  setPhaseOutput(task, 'development', truncate(result.text || '', 2000));
+  setPhase(task, 'development', 'complete');
+  recordDecision(task, 'development', 'Implementation complete', truncate(result.text || '', 300));
+}
+
+// Returns true on success, false if blocked (tests still failing).
+async function runTestingPhase(repo, task) {
+  setStage(task, 'testing');
+  setPhase(task, 'testing', 'active');
+
+  const coverageResult = await runOpenCode(repo.path, buildTestingAgentPrompt(task.problemStatement), task, 'testing');
+  commitIfChanges(repo.path, `SF: ${task.slug} - testing (coverage)`);
+  recordDecision(task, 'testing', 'Test coverage reviewed/extended', truncate(coverageResult.text || '', 300));
+
+  if (!task.testCommand) task.testCommand = detectTestCommand(repo.path);
+  if (!task.testCommand) {
+    appendLog(task, 'testing', 'No test command detected for this repo — skipping test execution.\n');
+    task.testResult = { skipped: true };
+    setPhaseOutput(task, 'testing', 'No test command detected.');
+    setPhase(task, 'testing', 'complete');
+    return true;
+  }
+
+  let attempt = 0;
+  while (attempt <= MAX_TEST_RETRIES) {
+    appendLog(task, 'testing', `$ ${task.testCommand}\n`);
+    const testRun = await runShellCommand(repo.path, task.testCommand, TEST_TIMEOUT_MS);
+    task.testResult = { command: task.testCommand, code: testRun.code, output: truncate(testRun.output, 4000) };
+    appendLog(task, 'testing', testRun.output + '\n');
+    saveTasks();
+
+    if (testRun.code === 0) {
+      recordDecision(
+        task,
+        'testing',
+        'Tests passed',
+        attempt === 0 ? `\`${task.testCommand}\` passed on the first run` : `\`${task.testCommand}\` passed after ${attempt} fix attempt(s)`
+      );
+      setPhaseOutput(task, 'testing', `${task.testCommand} — passed`);
+      setPhase(task, 'testing', 'complete');
+      return true;
+    }
+
+    recordDecision(task, 'testing', `Tests failed (attempt ${attempt})`, truncate(testRun.output, 300));
+    attempt++;
+    if (attempt > MAX_TEST_RETRIES) break;
+    appendLog(task, 'testing', `Tests failed — Development agent attempting fix (${attempt}/${MAX_TEST_RETRIES}).\n`);
+    await runOpenCode(repo.path, buildDevelopmentFixPrompt(task.problemStatement, task.testResult.output), task, 'development');
+    commitIfChanges(repo.path, `SF: ${task.slug} - fix attempt ${attempt}`);
+  }
+
+  task.blockedReason = 'Tests still failing after max fix attempts';
+  recordDecision(task, 'testing', 'Blocked', task.blockedReason);
+  setPhase(task, 'testing', 'blocked');
+  setStage(task, 'blocked');
+  return false;
+}
+
+// Returns 'blocked' if a review-driven fix broke tests, otherwise undefined.
+async function runCodeReviewPhase(repo, task) {
+  setStage(task, 'codeReview');
+  setPhase(task, 'codeReview', 'active');
+  let reviewAttempt = 0;
+
+  while (true) {
+    const diff = diffAgainstBase(repo.path, task.baseBranch);
+    const result = await runOpenCode(repo.path, buildCodeReviewPrompt(task.problemStatement, diff), task, 'codeReview');
+    const verdictMatch = /VERDICT:\s*(CLEAN|ISSUES)/i.exec(result.text || '');
+    const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : 'UNKNOWN';
+    task.reviewResult = { verdict, findings: truncate(result.text || '', 4000), attempt: reviewAttempt };
+    setPhaseOutput(task, 'codeReview', task.reviewResult.findings);
+    saveTasks();
+
+    if (verdict !== 'ISSUES' || reviewAttempt >= MAX_REVIEW_RETRIES) {
+      recordDecision(
+        task,
+        'codeReview',
+        `Review: ${verdict}${verdict === 'ISSUES' ? ' (accepted after max retries)' : ''}`,
+        truncate(result.text || '', 300)
+      );
+      setPhase(task, 'codeReview', 'complete');
+      return;
+    }
+
+    recordDecision(task, 'codeReview', 'Review: ISSUES (retrying)', truncate(result.text || '', 300));
+    reviewAttempt++;
+    appendLog(task, 'codeReview', `Review flagged issues — Development agent fixing (attempt ${reviewAttempt}/${MAX_REVIEW_RETRIES}).\n`);
+    await runOpenCode(repo.path, buildCodeReviewFixPrompt(task.problemStatement, task.reviewResult.findings), task, 'development');
+    commitIfChanges(repo.path, `SF: ${task.slug} - review fix attempt ${reviewAttempt}`);
+
+    if (task.testCommand) {
+      appendLog(task, 'codeReview', `$ ${task.testCommand}\n`);
+      const retestRun = await runShellCommand(repo.path, task.testCommand, TEST_TIMEOUT_MS);
+      task.testResult = { command: task.testCommand, code: retestRun.code, output: truncate(retestRun.output, 4000) };
+      appendLog(task, 'codeReview', retestRun.output + '\n');
+      saveTasks();
+      if (retestRun.code !== 0) {
+        task.blockedReason = 'Review-driven fix broke previously-passing tests';
+        recordDecision(task, 'codeReview', 'Blocked', task.blockedReason);
+        setPhase(task, 'codeReview', 'blocked');
+        setStage(task, 'blocked');
+        return 'blocked';
+      }
+      recordDecision(task, 'codeReview', 'Tests still passing after review fix', `\`${task.testCommand}\` exit 0`);
+    }
+  }
+}
+
+async function runDocumentationPhase(repo, task) {
+  setStage(task, 'documentation');
+  setPhase(task, 'documentation', 'active');
+  const result = await runOpenCode(repo.path, buildDocumentationPrompt(task), task, 'documentation');
+  commitIfChanges(repo.path, `SF: ${task.slug} - documentation`);
+  task.documentationResult = truncate(result.text || '', 8000);
+  setPhaseOutput(task, 'documentation', task.documentationResult);
+  setPhase(task, 'documentation', 'complete');
+  recordDecision(task, 'documentation', 'Report drafted', 'Documentation agent compiled the final report narrative.');
+}
+
+// ---------- pipeline orchestration ----------
 
 const repoQueues = new Map();
 
@@ -479,147 +966,153 @@ async function runTask(task) {
     return;
   }
 
-  // Always branch from the repo's recorded default branch, not whatever is
-  // currently checked out — a previous task that errored/got killed mid-run
-  // can leave the working tree on its own now-abandoned branch, and the next
-  // task must not silently build on top of that.
-  task.baseBranch = repo.defaultBranch || git(repo.path, 'rev-parse --abbrev-ref HEAD').trim();
-  try {
-    git(repo.path, `checkout ${task.baseBranch}`);
-  } catch (e) {
-    throw new Error(`Could not check out default branch ${task.baseBranch} before starting: ${e.message}`);
-  }
-  setStage(task, 'plan');
-  task.branch = createTaskBranch(repo.path, task.slug);
-  appendLog(task, 'plan', `Created branch ${task.branch} off ${task.baseBranch}\n`);
+  // A task that already has a branch is being RESUMED — either because the
+  // server restarted while it was paused (awaiting_clarification/
+  // awaiting_approval) or while a phase was actively running. Either way,
+  // re-running the whole pipeline from the top would re-create the branch,
+  // re-run already-complete phases, and re-ask already-answered questions.
+  // Detect it and pick up where the persisted state says we left off.
+  const resuming = !!task.branch;
 
-  const planResult = await runOpenCode(repo.path, buildPlanPrompt(task.problemStatement), task);
-  commitIfChanges(repo.path, `SF: ${task.slug} - plan`);
-  const approachMatch = /APPROACH:\s*(.*)/i.exec(planResult.text || '');
-  const riskMatch = /RISK:\s*(.*)/i.exec(planResult.text || '');
-  task.planResult = {
-    raw: truncate(planResult.text || '', 3000),
-    approach: approachMatch ? approachMatch[1].trim() : null,
-    risk: riskMatch ? riskMatch[1].trim() : null,
+  if (!resuming) {
+    // Always branch from the repo's recorded default branch, not whatever
+    // is currently checked out — a previous task that errored/got killed
+    // mid-run can leave the working tree on its own now-abandoned branch,
+    // and the next task must not silently build on top of that.
+    task.baseBranch = repo.defaultBranch || git(repo.path, 'rev-parse --abbrev-ref HEAD').trim();
+    try {
+      git(repo.path, `checkout ${task.baseBranch}`);
+    } catch (e) {
+      throw new Error(`Could not check out default branch ${task.baseBranch} before starting: ${e.message}`);
+    }
+    initPhases(task);
+    task.branch = createTaskBranch(repo.path, task.slug);
+    appendLog(task, 'businessAnalysis', `Created branch ${task.branch} off ${task.baseBranch}\n`);
+    saveTasks();
+  } else {
+    try {
+      git(repo.path, `checkout ${task.branch}`);
+    } catch (e) {
+      throw new Error(`Could not resume task: branch ${task.branch} is missing (${e.message})`);
+    }
+    appendLog(task, task.stage, `\n[factory] Resumed after a server restart (branch ${task.branch}).\n`);
+  }
+
+  // Resuming skips phases the persisted state already shows complete —
+  // otherwise re-running runBusinessAnalystPhase from scratch would
+  // re-invoke the LLM and potentially re-ask a question that was already
+  // answered before the restart.
+  const RESUME_INDEX = {
+    queued: 0, businessAnalysis: 0, awaiting_clarification: 0,
+    architecture: 1, awaiting_approval: 1,
+    development: 2, testing: 3, codeReview: 4, documentation: 5,
   };
-  saveTasks();
-  recordDecision(task, 'plan', 'Approach chosen', task.planResult.approach || '(no APPROACH line parsed from plan output)');
-  if (task.planResult.risk && !/^none\.?$/i.test(task.planResult.risk)) {
-    recordDecision(task, 'plan', 'Risk identified', task.planResult.risk);
-  }
+  const startIndex = resuming ? (RESUME_INDEX[task.stage] ?? 0) : 0;
 
-  let testPass = false;
-  let lastTestOutput = '';
-  let attempt = 0;
+  try {
+    if (startIndex <= 0) await runBusinessAnalystPhase(repo, task);
+    if (startIndex <= 1) await runArchitectPhase(repo, task);
+    if (startIndex <= 2) await runDevelopmentPhase(repo, task);
 
-  while (attempt <= MAX_TEST_RETRIES) {
-    setStage(task, 'coding');
-    const prompt = attempt === 0 ? buildCodingPrompt(task.problemStatement, task.planResult.raw) : buildFixPrompt(task.problemStatement, lastTestOutput);
-    await runOpenCode(repo.path, prompt, task);
-    commitIfChanges(repo.path, attempt === 0 ? `SF: ${task.slug} - implement` : `SF: ${task.slug} - fix attempt ${attempt}`);
+    let testsOk = true;
+    if (startIndex <= 3) testsOk = await runTestingPhase(repo, task);
+    if (!testsOk) return;
 
-    setStage(task, 'testing');
-    if (!task.testCommand) task.testCommand = detectTestCommand(repo.path);
-    if (!task.testCommand) {
-      appendLog(task, 'testing', 'No test command detected for this repo — skipping testing stage.\n');
-      task.testResult = { skipped: true };
-      testPass = true;
-      break;
+    let reviewOutcome;
+    if (startIndex <= 4) reviewOutcome = await runCodeReviewPhase(repo, task);
+    if (reviewOutcome === 'blocked') return;
+
+    if (startIndex <= 5) await runDocumentationPhase(repo, task);
+
+    recordDecision(
+      task,
+      'done',
+      'Pipeline complete',
+      `${task.planApproval.round} plan revision(s), ${task.modelSwaps || 0} model swap(s), review verdict: ${task.reviewResult.verdict}`
+    );
+    setStage(task, 'done');
+
+    // Push, open a PR, and merge it automatically — no human click. A
+    // failure here (no remote, gh error, etc.) is logged and surfaced via
+    // prError but does NOT turn an otherwise-successful Done task into an
+    // Error — the manual Push/Merge endpoints remain as a fallback.
+    try {
+      await pushAndCreatePR(repo, task);
+      await mergeExistingPR(repo, task);
+    } catch (e) {
+      appendLog(task, 'done', `[factory] Automatic push/PR/merge did not complete: ${String((e && e.message) || e)}\n`);
     }
-    appendLog(task, 'testing', `$ ${task.testCommand}\n`);
-    const testRun = await runShellCommand(repo.path, task.testCommand, TEST_TIMEOUT_MS);
-    lastTestOutput = testRun.output;
-    task.testResult = { command: task.testCommand, code: testRun.code, output: truncate(testRun.output, 4000) };
-    appendLog(task, 'testing', testRun.output + '\n');
-    saveTasks();
-
-    if (testRun.code === 0) {
-      testPass = true;
-      recordDecision(
-        task,
-        'testing',
-        'Tests passed',
-        attempt === 0 ? `\`${task.testCommand}\` passed on the first attempt` : `\`${task.testCommand}\` passed after ${attempt} fix attempt(s)`
-      );
-      break;
-    }
-    recordDecision(task, 'testing', `Tests failed (attempt ${attempt})`, truncate(testRun.output, 300));
-    attempt++;
-    if (attempt <= MAX_TEST_RETRIES) {
-      appendLog(task, 'testing', `Tests failed — attempting fix (${attempt}/${MAX_TEST_RETRIES}).\n`);
+  } finally {
+    // Always leave the repo back on its real default branch when a task
+    // finishes — done, blocked, or crashed.
+    try {
+      git(repo.path, `checkout ${task.baseBranch}`);
+    } catch (e) {
+      appendLog(task, task.stage, `[factory] Warning: could not return repo to ${task.baseBranch} after finishing: ${e.message}\n`);
     }
   }
+}
 
-  if (!testPass) {
-    task.blockedReason = 'Tests still failing after max fix attempts';
-    recordDecision(task, 'testing', 'Blocked', task.blockedReason);
-    setStage(task, 'blocked');
-    return;
+// ---------- report assembly ----------
+
+function buildReportData(task, repo) {
+  return {
+    projectOverview: {
+      problemStatement: task.problemStatement,
+      repo: repo ? repo.name : null,
+      createdAt: task.createdAt,
+      completedAt: task.updatedAt,
+      status: task.stage,
+    },
+    requirementsDoc: task.requirementsDoc || null,
+    clarifications: task.clarifications || [],
+    planApproval: task.planApproval || null,
+    planResult: task.planResult || null,
+    phases: task.phases || [],
+    testResult: task.testResult || null,
+    reviewResult: task.reviewResult || null,
+    documentation: task.documentationResult || null,
+    decisionLog: task.decisionLog || [],
+    pr: { url: task.prUrl || null, status: task.prStatus || null },
+    pendingIssuesOrLimitations:
+      task.blockedReason ||
+      (task.reviewResult && task.reviewResult.verdict === 'ISSUES' ? 'Code review flagged issues that were accepted after max retry attempts.' : null) ||
+      null,
+    finalStatus: task.stage,
+  };
+}
+
+// ---------- OpenRouter live model catalog ----------
+
+let modelsCache = { at: 0, data: [] };
+
+function fetchOpenRouterModels() {
+  if (Date.now() - modelsCache.at < 5 * 60 * 1000 && modelsCache.data.length) {
+    return Promise.resolve(modelsCache.data);
   }
-
-  let reviewAttempt = 0;
-  while (true) {
-    setStage(task, 'review');
-    const diff = diffAgainstBase(repo.path, task.baseBranch);
-    const reviewResult = await runOpenCode(repo.path, buildReviewPrompt(task.problemStatement, diff), task);
-    const verdictMatch = /VERDICT:\s*(CLEAN|ISSUES)/i.exec(reviewResult.text || '');
-    const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : 'UNKNOWN';
-    task.reviewResult = {
-      verdict,
-      findings: truncate(reviewResult.text || '', 4000),
-      attempt: reviewAttempt,
-    };
-    saveTasks();
-
-    if (verdict !== 'ISSUES' || reviewAttempt >= MAX_REVIEW_RETRIES) {
-      // CLEAN, UNKNOWN (couldn't parse a verdict — don't loop forever on a
-      // parsing miss), or ISSUES but out of retries: proceed to Done either
-      // way. An ISSUES verdict after retries is surfaced on the card, not
-      // hidden, but does not block the pipeline — this is agent review, not
-      // agent review + required human sign-off (see README design choices).
-      recordDecision(
-        task,
-        'review',
-        `Review: ${verdict}${verdict === 'ISSUES' ? ' (accepted after max retries)' : ''}`,
-        truncate(reviewResult.text || '', 300)
-      );
-      break;
-    }
-
-    recordDecision(task, 'review', 'Review: ISSUES (retrying)', truncate(reviewResult.text || '', 300));
-    reviewAttempt++;
-    appendLog(task, 'review', `Review flagged issues — feeding findings back for a fix (attempt ${reviewAttempt}/${MAX_REVIEW_RETRIES}).\n`);
-    setStage(task, 'coding');
-    await runOpenCode(repo.path, buildReviewFixPrompt(task.problemStatement, task.reviewResult.findings), task);
-    commitIfChanges(repo.path, `SF: ${task.slug} - review fix attempt ${reviewAttempt}`);
-
-    // Re-run tests after a review-driven fix — a fix for one of the
-    // reviewer's concerns could just as easily break something tests were
-    // already covering.
-    if (task.testCommand) {
-      setStage(task, 'testing');
-      appendLog(task, 'testing', `$ ${task.testCommand}\n`);
-      const retestRun = await runShellCommand(repo.path, task.testCommand, TEST_TIMEOUT_MS);
-      task.testResult = { command: task.testCommand, code: retestRun.code, output: truncate(retestRun.output, 4000) };
-      appendLog(task, 'testing', retestRun.output + '\n');
-      saveTasks();
-      if (retestRun.code !== 0) {
-        task.blockedReason = 'Review-driven fix broke previously-passing tests';
-        recordDecision(task, 'testing', 'Blocked', task.blockedReason);
-        setStage(task, 'blocked');
-        return;
-      }
-      recordDecision(task, 'testing', 'Tests still passing after review fix', `\`${task.testCommand}\` exit 0`);
-    }
-  }
-
-  recordDecision(
-    task,
-    'done',
-    'Pipeline complete',
-    `${reviewAttempt} review retry(s), ${task.modelSwaps || 0} model swap(s), review verdict: ${task.reviewResult.verdict}`
-  );
-  setStage(task, 'done');
+  return new Promise((resolve) => {
+    https
+      .get('https://openrouter.ai/api/v1/models', (res) => {
+        let body = '';
+        res.on('data', (d) => (body += d));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(body);
+            const models = (parsed.data || []).map((m) => ({
+              id: `openrouter/${m.id}`,
+              name: m.name,
+              free: m.id.endsWith(':free'),
+              pricing: m.pricing,
+            }));
+            modelsCache = { at: Date.now(), data: models };
+            resolve(models);
+          } catch (e) {
+            resolve(modelsCache.data);
+          }
+        });
+      })
+      .on('error', () => resolve(modelsCache.data));
+  });
 }
 
 // ---------- http api ----------
@@ -627,6 +1120,48 @@ async function runTask(task) {
 const app = express();
 app.use(express.json());
 app.use(express.static(path.join(ROOT, 'public')));
+
+// Server-side folder browser for the "Browse..." picker in the Connect
+// Repository form. A plain <input type="file" webkitdirectory> can open the
+// OS folder picker, but browsers deliberately never expose the absolute
+// path of a selected folder (security restriction) — and the backend needs
+// a real filesystem path to run git against. Since this server already has
+// full local filesystem access (same trust level as every other endpoint
+// here), listing directories server-side is the correct way to do this for
+// a local-only tool, not a workaround.
+app.get('/api/browse', (req, res) => {
+  const requested = req.query.dir ? path.resolve(String(req.query.dir)) : os.homedir();
+  let stat;
+  try {
+    stat = fs.statSync(requested);
+  } catch (e) {
+    return res.status(400).json({ error: `Path does not exist: ${requested}` });
+  }
+  if (!stat.isDirectory()) {
+    return res.status(400).json({ error: `Not a directory: ${requested}` });
+  }
+
+  let entries;
+  try {
+    entries = fs
+      .readdirSync(requested, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+      .map((e) => {
+        const fullPath = path.join(requested, e.name);
+        return { name: e.name, path: fullPath, isGitRepo: isGitRepo(fullPath) };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch (e) {
+    return res.status(400).json({ error: `Could not read directory: ${String(e.message || e)}` });
+  }
+
+  const parent = path.dirname(requested);
+  res.json({
+    path: requested,
+    parent: parent === requested ? null : parent,
+    entries,
+  });
+});
 
 app.get('/api/repos', (req, res) => res.json(repos));
 
@@ -636,7 +1171,7 @@ app.post('/api/repos', (req, res) => {
   const resolved = path.resolve(repoPath);
   if (!fs.existsSync(resolved)) return res.status(400).json({ error: `Path does not exist: ${resolved}` });
   if (!isGitRepo(resolved)) return res.status(400).json({ error: `Not a git repo (no .git found): ${resolved}` });
-  const defaultBranch = git(resolved, 'rev-parse --abbrev-ref HEAD').trim();
+  const defaultBranch = detectDefaultBranch(resolved);
   const repo = { id: crypto.randomUUID(), path: resolved, name: name || path.basename(resolved), connectedAt: Date.now(), defaultBranch };
   repos.push(repo);
   saveRepos();
@@ -676,8 +1211,9 @@ app.post('/api/tasks', (req, res) => {
     log: [],
     createdAt: Date.now(),
     updatedAt: Date.now(),
-    modelUsed: PRIMARY_MODEL,
     modelSwaps: 0,
+    clarifications: [],
+    pendingQuestion: null,
   };
   tasks.push(task);
   saveTasks();
@@ -686,74 +1222,207 @@ app.post('/api/tasks', (req, res) => {
   res.json(serializeTask(task));
 });
 
-// Explicit, user-triggered only — never fired by the pipeline itself. See
-// the "push / PR / merge" comment above pushBranch() for why.
+app.post('/api/tasks/:id/answer', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'task not found' });
+  if (task.stage !== 'awaiting_clarification') {
+    return res.status(400).json({ error: `Task is not awaiting a clarification (currently: ${task.stage})` });
+  }
+  const { answer } = req.body || {};
+  if (!answer) return res.status(400).json({ error: 'answer is required' });
+  const resumed = resumeTask(task.id, answer);
+  if (!resumed) return res.status(409).json({ error: 'No pending clarification to resume' });
+  res.json(serializeTask(task));
+});
+
+app.post('/api/tasks/:id/approve', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'task not found' });
+  if (task.stage !== 'awaiting_approval') {
+    return res.status(400).json({ error: `Task is not awaiting plan approval (currently: ${task.stage})` });
+  }
+  const { approved, feedback } = req.body || {};
+  if (typeof approved !== 'boolean') return res.status(400).json({ error: 'approved (boolean) is required' });
+  const resumed = resumeTask(task.id, { approved, feedback });
+  if (!resumed) return res.status(409).json({ error: 'No pending approval to resume' });
+  res.json(serializeTask(task));
+});
+
+// Manual fallback — runTask already calls these automatically on Done.
 app.post('/api/tasks/:id/pr', async (req, res) => {
   const task = tasks.find((t) => t.id === req.params.id);
   if (!task) return res.status(404).json({ error: 'task not found' });
   if (task.stage !== 'done') return res.status(400).json({ error: `Task must be Done first (currently: ${task.stage})` });
   if (task.prUrl) return res.status(400).json({ error: 'PR already created for this task' });
-
   const repo = repos.find((r) => r.id === task.repoId);
   if (!repo) return res.status(404).json({ error: 'connected repo no longer exists' });
-  if (!hasRemote(repo.path)) return res.status(400).json({ error: 'This repo has no git remote configured — nothing to push to.' });
 
   try {
-    appendLog(task, task.stage, `\n[factory] Pushing ${task.branch} to origin...\n`);
-    await pushBranch(repo.path, task.branch);
-
-    const title = `SF: ${task.problemStatement.slice(0, 72)}`;
-    const body = [
-      `Problem statement:\n${task.problemStatement}`,
-      '',
-      `Review verdict: ${task.reviewResult ? task.reviewResult.verdict : 'N/A'}`,
-      task.testResult && !task.testResult.skipped ? `Tests: \`${task.testResult.command}\` exit ${task.testResult.code}` : 'Tests: skipped (no test command detected)',
-      '',
-      '_Opened by the local Software Factory dashboard._',
-    ].join('\n');
-
-    appendLog(task, task.stage, `[factory] Creating PR (base: ${task.baseBranch})...\n`);
-    const pr = await createPullRequest(repo.path, task.branch, task.baseBranch, title, body);
-    task.prUrl = pr.url;
-    task.prNumber = pr.number;
-    task.prStatus = 'open';
-    appendLog(task, task.stage, `[factory] PR opened: ${pr.url}\n`);
-    saveTasks();
-    broadcastTask(task);
+    await pushAndCreatePR(repo, task);
     res.json(serializeTask(task, { includeLog: true }));
   } catch (e) {
-    const message = String((e && e.message) || e);
-    appendLog(task, task.stage, `[factory] PR creation failed: ${message}\n`);
-    task.prError = message;
-    saveTasks();
-    res.status(500).json({ error: message });
+    res.status(500).json({ error: String((e && e.message) || e) });
   }
 });
 
 app.post('/api/tasks/:id/merge', async (req, res) => {
   const task = tasks.find((t) => t.id === req.params.id);
   if (!task) return res.status(404).json({ error: 'task not found' });
-  if (!task.prNumber) return res.status(400).json({ error: 'No PR exists for this task yet' });
   if (task.prStatus === 'merged') return res.status(400).json({ error: 'Already merged' });
-
   const repo = repos.find((r) => r.id === task.repoId);
   if (!repo) return res.status(404).json({ error: 'connected repo no longer exists' });
 
   try {
-    appendLog(task, task.stage, `\n[factory] Merging PR #${task.prNumber}...\n`);
-    await mergePullRequest(repo.path, task.prNumber);
-    task.prStatus = 'merged';
-    appendLog(task, task.stage, `[factory] Merged.\n`);
-    saveTasks();
-    broadcastTask(task);
+    await mergeExistingPR(repo, task);
     res.json(serializeTask(task, { includeLog: true }));
   } catch (e) {
-    const message = String((e && e.message) || e);
-    appendLog(task, task.stage, `[factory] Merge failed: ${message}\n`);
-    task.prError = message;
-    saveTasks();
-    res.status(500).json({ error: message });
+    res.status(500).json({ error: String((e && e.message) || e) });
   }
+});
+
+app.get('/api/models', async (req, res) => {
+  const models = await fetchOpenRouterModels();
+  res.json(models);
+});
+
+app.get('/api/agent-config', (req, res) => {
+  res.json({ agents: AGENT_KEYS.map((k) => ({ key: k, label: AGENT_LABELS[k], model: agentModels[k] })) });
+});
+
+app.post('/api/agent-config', (req, res) => {
+  const { agent, model } = req.body || {};
+  if (!AGENT_KEYS.includes(agent)) return res.status(400).json({ error: `Unknown agent: ${agent}` });
+  if (!model) return res.status(400).json({ error: 'model is required' });
+  agentModels[agent] = model;
+  saveAgentModels();
+  res.json({ agents: AGENT_KEYS.map((k) => ({ key: k, label: AGENT_LABELS[k], model: agentModels[k] })) });
+});
+
+app.get('/api/tasks/:id/report', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'task not found' });
+  const repo = repos.find((r) => r.id === task.repoId);
+  res.json(buildReportData(task, repo));
+});
+
+app.get('/api/tasks/:id/report.pdf', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'task not found' });
+  const repo = repos.find((r) => r.id === task.repoId);
+  const report = buildReportData(task, repo);
+
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${task.slug}-report.pdf"`);
+
+  const doc = new PDFDocument({ margin: 50 });
+  doc.pipe(res);
+
+  const CODITAS_VIOLET = '#9900E6';
+  const CODITAS_TEXT = '#171717';
+  const CODITAS_GREY = '#736A85';
+
+  // PDFKit's standard Helvetica font uses WinAnsiEncoding, which covers
+  // Windows-1252 (so em-dashes, curly quotes, middle dots all render fine —
+  // confirmed via a real generated PDF) but NOT arrows or checkmark glyphs
+  // that LLM output commonly includes. Those rendered as mojibake in a real
+  // test ("→" became "!’") — this is the fix, not a precaution.
+  const PDF_UNSUPPORTED_GLYPHS = {
+    '→': '->',
+    '←': '<-',
+    '⇒': '=>',
+    '⇐': '<=',
+    '↔': '<->',
+    '✓': '[done]',
+    '✔': '[done]',
+    '✗': '[x]',
+    '✘': '[x]',
+  };
+  function sanitizeForPdf(text) {
+    if (!text) return text;
+    let out = text;
+    for (const [from, to] of Object.entries(PDF_UNSUPPORTED_GLYPHS)) {
+      out = out.split(from).join(to);
+    }
+    return out;
+  }
+
+  const h1 = (text) => {
+    doc.moveDown(0.5).fontSize(20).fillColor(CODITAS_VIOLET).font('Helvetica-Bold').text(sanitizeForPdf(text));
+    doc.fillColor(CODITAS_TEXT).font('Helvetica');
+  };
+  const h2 = (text) => {
+    doc.moveDown(0.8).fontSize(13).fillColor(CODITAS_TEXT).font('Helvetica-Bold').text(sanitizeForPdf(text));
+    doc.font('Helvetica');
+  };
+  const meta = (text) => {
+    doc.moveDown(0.2).fontSize(9).fillColor(CODITAS_GREY).font('Helvetica').text(sanitizeForPdf(text));
+    doc.fillColor(CODITAS_TEXT);
+  };
+  const body = (text) => {
+    doc.moveDown(0.3).fontSize(10).fillColor(CODITAS_TEXT).font('Helvetica').text(sanitizeForPdf(text) || '(none)');
+  };
+
+  h1('Software Factory — Project Report');
+  meta(`Generated ${new Date(Date.now()).toUTCString()} · Coditas`);
+
+  h2('1. Project Overview');
+  body(`Repository: ${report.projectOverview.repo || 'N/A'}`);
+  body(`Status: ${report.projectOverview.status}`);
+
+  h2('2. Original Requirements');
+  body(report.projectOverview.problemStatement);
+
+  h2('3. Clarifications & Decisions (Plan Mode)');
+  if (report.clarifications.length === 0) {
+    body('No clarifying questions were needed.');
+  } else {
+    report.clarifications.forEach((c, i) => {
+      body(`Q${i + 1}: ${c.question}`);
+      body(`A${i + 1}: ${c.answer}`);
+    });
+  }
+
+  h2('4. Execution Plan');
+  body(
+    report.planApproval
+      ? `Approval status: ${report.planApproval.status} (${report.planApproval.round} revision round(s))`
+      : 'N/A'
+  );
+
+  h2('5. Phase Details');
+  report.phases.forEach((p) => {
+    body(`${p.agent} — ${p.status}${p.model ? ` — model: ${p.model}` : ''}`);
+  });
+
+  h2('6. Architecture & Technical Decisions');
+  body(report.planApproval ? report.planApproval.architectureDoc : 'N/A');
+
+  h2('7. Development Summary');
+  const devPhase = report.phases.find((p) => p.name === 'development');
+  body(devPhase ? devPhase.output : 'N/A');
+
+  h2('8. Testing Performed & Results');
+  body(
+    report.testResult
+      ? report.testResult.skipped
+        ? 'Skipped — no test command detected.'
+        : `Command: ${report.testResult.command}\nExit code: ${report.testResult.code}\n\n${report.testResult.output}`
+      : 'N/A'
+  );
+
+  h2('9. Code Review Findings & Resolutions');
+  body(report.reviewResult ? `Verdict: ${report.reviewResult.verdict}\n\n${report.reviewResult.findings}` : 'N/A');
+
+  h2('10. Documentation Summary');
+  body(report.documentation || 'N/A');
+
+  h2('11. Pending Issues / Limitations');
+  body(report.pendingIssuesOrLimitations || 'None identified.');
+
+  h2('12. Final Completion Status');
+  body(`${report.finalStatus}${report.pr.url ? ` — PR: ${report.pr.url} (${report.pr.status})` : ''}`);
+
+  doc.end();
 });
 
 app.get('/events', (req, res) => {
@@ -766,6 +1435,18 @@ app.get('/events', (req, res) => {
   sseClients.add(res);
   req.on('close', () => sseClients.delete(res));
 });
+
+// Re-arm any task that was mid-pipeline when the server last stopped.
+// Without this, a task paused at awaiting_clarification/awaiting_approval
+// is permanently stuck: its persisted state still says "waiting for you,"
+// but the in-memory Promise that was actually waiting died with the old
+// process, so clicking Approve/Answer reaches the server correctly but has
+// nothing left to resume. Confirmed as a real bug, not a hypothetical one.
+for (const task of tasks) {
+  if (!['done', 'blocked', 'error'].includes(task.stage) && task.repoId) {
+    enqueueTask(task);
+  }
+}
 
 const PORT = process.env.SF_DASHBOARD_PORT || 4747;
 app.listen(PORT, () => {

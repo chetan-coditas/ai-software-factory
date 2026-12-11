@@ -2,200 +2,210 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-chetan--coditas%2Fai--software--factory-181717?logo=github)](https://github.com/chetan-coditas/ai-software-factory)
 
-A local web dashboard that connects to any git repository on disk, accepts a
-plain-text problem statement, and drives it through a full pipeline —
-**Coding → Testing → Review → Done → Push & PR → Merge** — using
-[OpenCode](https://opencode.ai) against free OpenRouter models. Progress
-shows up live on a kanban board with no manual refresh needed.
+A local, Coditas-branded web dashboard that connects to any git repository on
+disk, takes a plain-text problem statement, and drives it through a governed
+six-agent pipeline — **Business Analyst → Architect (plan approval) →
+Development → Testing → Code Review → Documentation → Done → Push & PR →
+Merge** — using [OpenCode](https://opencode.ai) against free (or paid, with a
+warning) OpenRouter models. Progress shows live on a phase-columns board with
+no manual refresh needed.
 
-This is the actual "factory": you don't write code yourself here — you point
-it at a repo, describe what you want, and watch it work. See `../PLAN.md` for
-the one-page plan (agents / checks / status reporting); this file is the
-implementation detail underneath it.
+You don't write code yourself here — you connect a repo, describe what you
+want, answer the occasional clarifying question, approve (or revise) the
+plan, and watch the rest run. See `../PLAN.md` for the one-page plan (agents /
+checks / status reporting); this file is the implementation detail
+underneath it.
 
 ## What it does
 
-1. **Connect a repo** — paste an absolute path to any existing local git
-   repository. The dashboard records that repo's current branch as its
-   `defaultBranch`, so every future task on it always starts from a known,
-   clean base, regardless of what a previous run left behind.
-2. **Submit a problem statement** — a task is created and immediately starts
-   running, with no human approval gate in between stages (an explicit design
-   choice — see "Design choices" below).
-3. **The pipeline runs automatically**, per task:
-   - **Coding** — creates a dedicated branch (`sf/<slug>`) off the repo's
-     default branch, then runs OpenCode non-interactively against that exact
-     checkout to implement the problem statement. Commits if anything
-     changed.
-   - **Testing** — auto-detects the repo's test command (see "Test
-     detection" below) and runs it for real. If it fails, the failure output
-     is fed back to the agent as a fix prompt and it retries — up to 2 fix
-     attempts — before giving up and moving the task to **Blocked** instead
-     of pretending success.
-   - **Review** — a second, independent OpenCode call reviews the actual
-     `git diff` against the original problem statement, checking for stub
-     code, missing error handling, hardcoded secrets, and whether the diff
-     actually satisfies what was asked. It returns a `CLEAN` or `ISSUES`
-     verdict. On `ISSUES`, the findings are fed back for one fix attempt and
-     tests are re-run before re-reviewing — but after that one retry, the
-     task proceeds to Done regardless of verdict (recorded and shown on the
-     card, not hidden).
-   - **Done** (or **Blocked** / **Error** if something didn't work out).
-4. **Push & Create PR, then Merge** — both require an explicit button click
-   on a Done card, each with its own confirmation dialog. Neither is ever
-   triggered automatically by the pipeline. Push & Create PR fails clearly
-   if the repo has no git remote configured; Merge requires a PR to already
-   exist. Uses the `gh` CLI, which must be installed and authenticated.
-5. **Everything streams live** over Server-Sent Events: stage changes, every
-   line of agent/test output, model swaps — all pushed to the browser as they
-   happen. Click any card for the full log, test output, and review findings.
+1. **Connect a repo** — paste an absolute path, or use the **Browse...**
+   button (a server-side folder picker — a plain `<input type=file>` can't
+   expose an absolute path, so this lists real directories from the backend
+   instead, flagging which ones are already git repos). The dashboard
+   records the repo's real default branch (via `origin/HEAD`, or a live
+   `ls-remote` if that's not cached locally — never just "whatever's
+   currently checked out," which was the source of a real bug: see "Lessons
+   learned" below).
+2. **Submit a problem statement** — a project is created and the pipeline
+   starts immediately.
+3. **Business Analyst** — reads the problem statement and either asks
+   **exactly one** short clarifying question (never a batch) or, once it has
+   enough information, writes a full requirements document. Capped at 3
+   clarification rounds (`MAX_CLARIFICATION_ROUNDS`) — after that it proceeds
+   using its best judgement, explicitly flagged as an assumption.
+4. **Architect** — writes a technical plan (`SF_PLAN_<slug>.md`, one file per
+   project — deliberately not a single shared filename, after an earlier
+   version caused real merge conflicts between unrelated projects) and
+   **pauses for human approval**. Approve it, or request changes with
+   feedback; a rejection feeds your feedback back to the Architect for a
+   revised draft, capped at 3 revision rounds (`MAX_PLAN_REVISIONS`).
+5. **Development** implements the approved plan. **Testing** reviews/extends
+   test coverage, then runs the repo's auto-detected test command for real,
+   feeding failures back to Development for a fix (up to
+   `MAX_TEST_RETRIES` = 2) before giving up and marking the project
+   **Blocked**. **Code Review** checks the real diff, returns CLEAN/ISSUES,
+   and gets one fix-and-re-review retry on ISSUES (`MAX_REVIEW_RETRIES` = 1)
+   before proceeding to Done regardless — the verdict is always visible, not
+   a silent pass-through. **Documentation** makes one consolidated pass
+   (not one call per phase, to keep free-tier usage bounded) producing the
+   human-readable narrative used in the final report.
+6. **Push, Create PR, and Merge — fully automatic** the moment a project
+   reaches Done. No click, no confirmation dialog. This was **not** the
+   original design (see "Design choices"); if the repo has no remote, this
+   step is skipped and logged, not treated as an error. Manual
+   `/pr`/`/merge` endpoints remain as a fallback.
+7. **Final report**, once Done: a 12-section human-readable report
+   (overview, requirements, clarifications, plan, phase-by-phase detail,
+   architecture, development summary, testing, code review, documentation,
+   pending issues, final status) with a **Download PDF** button that
+   generates a real PDF on demand via `pdfkit`.
+8. **Settings page**: per-agent model selection (Business Analyst, Architect,
+   Development, Testing, Code Review, Documentation each independently
+   configurable), populated from OpenRouter's live catalog. Picking a
+   non-free model shows an explicit cost warning before you can save it.
+9. **Everything streams live** over Server-Sent Events — phase transitions,
+   every line of agent/test output, model swaps — pushed to the browser as
+   they happen.
 
-Coding/Testing/Review/Done never touch a remote — only the explicit Push/PR/
-Merge actions do, and only when you click them.
+Only Push/Create PR/Merge ever touch a remote, and only for the repo you
+explicitly connected.
+
+## Resumability (a real bug, fixed, not a hypothetical)
+
+Each paused project (`awaiting_clarification`/`awaiting_approval`) used to be
+held open purely by an in-memory JavaScript `Promise`. Restarting the server
+killed that Promise while the project's *persisted* state still said
+"waiting for you" — clicking Approve/Answer reached the server correctly but
+had nothing left to resume, so it silently did nothing. Fixed for real: on
+every startup, the server re-enters the pipeline for any non-terminal
+project; the Business Analyst/Architect phases detect they're resuming into
+an already-active pause and skip straight back to waiting instead of
+re-asking or redrafting. Verified against a real stuck project, not a
+synthetic one.
 
 ## Design choices (and why)
 
-These were deliberate decisions, not defaults that happened to be easiest:
-
-- **Auto-advance, no human gate between stages.** Once you submit a problem
-  statement, it runs start to finish unattended. This trades the safety of a
-  human checkpoint for speed — appropriate for free-tier experimentation, not
-  necessarily for production-critical repos.
+- **Business Analyst and Architect gate; Development/Testing/Code
+  Review/Documentation don't.** This is a deliberate split, not an
+  oversight: a human should see and approve *what* gets built and *how*
+  before any code is written, but once that's settled, the execution phases
+  run unattended for speed.
 - **Review gates once, then stops insisting.** An `ISSUES` verdict triggers
-  exactly one fix-and-re-review cycle (`MAX_REVIEW_RETRIES = 1`). If still
-  `ISSUES` after that, the task proceeds to Done anyway — the verdict is
-  recorded and visible, never hidden, but this isn't a hard quality bar that
-  can block a task forever. A capped retry, not unlimited gating or silent
-  pass-through.
-- **Auto-detected test command**, not a per-repo manual prompt — lower
-  friction connecting a new repo, at the cost of silently skipping Testing
-  (straight to Review) if detection finds nothing it recognizes.
-- **Branch isolation per task.** Every task works on its own `sf/<slug>`
-  branch, never the branch you had checked out. The pipeline always starts by
-  checking out the repo's *recorded* default branch before branching again —
-  this was added after a real bug where a crashed task left the repo on a
-  dead branch and the next task silently built on top of it.
-- **Push/PR/Merge are human-gated, deliberately, even though everything
-  else auto-advances.** Pushing to a remote and merging into a shared branch
-  are the two actions in this whole system that are genuinely hard to fully
-  undo and visible to anyone else with access to the repo. Every other stage
-  trades governance for speed; these two don't, on purpose — each requires
-  its own explicit click and confirmation dialog, every single time, never a
-  standing "auto-merge" setting.
+  exactly one fix-and-re-review cycle. If still `ISSUES` after that, the
+  project proceeds to Done anyway — recorded and visible, never hidden, but
+  not a quality bar that can block a project forever.
+- **Push/PR/Merge run fully automatically — this was explicitly requested,
+  reversing an earlier manual-gate design.** Pushing to a remote and merging
+  into a shared branch are the two actions in this whole system that are
+  genuinely hard to fully undo. That gate was removed at explicit user
+  request, for repos the user owns and connects deliberately. If you connect
+  a repo with other collaborators, or one where a bad merge actually
+  matters, know that this tool merges to the default branch with **zero**
+  review step the moment a project finishes.
+- **One Documentation pass, not one per phase.** Real rate limits have been
+  observed on this session's free-tier usage; an extra LLM call per phase
+  for documentation wasn't worth the added exposure to those limits.
+- **Per-project plan filenames (`SF_PLAN_<slug>.md`), not a shared
+  `SF_PLAN.md`.** A shared filename meant every project's Architect phase
+  rewrote the exact same file, which merged fine the first time and then
+  produced a real, reproduced merge conflict the moment two projects'
+  branches diverged even slightly. Fixed by giving every project its own
+  plan file.
 
 ## Pipeline internals (what's actually running)
 
-- **OpenCode invocation**: `opencode run -m <model> --auto --dir <repoPath> "<prompt>"`,
-  spawned with `cwd` also set to the repo path and `stdin` closed.
-  - `--auto` is required — without it, OpenCode can block indefinitely
-    waiting for a permission approval that never arrives over a plain spawned
-    process (no TTY attached). This was a real bug found during testing: the
-    first version hung for the full 5-minute timeout before being killed.
-  - `--dir <repoPath>` is also required, defensively, in addition to `cwd` —
-    OpenCode can attach to an already-running local server/session rather
-    than always starting fresh scoped to the invocation's `cwd`. Without
-    `--dir`, a real test run wrote files into the dashboard's own source tree
-    instead of the connected repo. The agent actually caught and
-    self-corrected that specific failure on its own retry — but the fix was
-    still needed so it doesn't happen at all.
-  - A 5-minute timeout (`OPENCODE_TIMEOUT_MS`) kills a hung call.
-- **Automatic free-model fallback**: if a call fails and the combined
-  stdout/stderr matches a rate-limit pattern, the task automatically retries
-  the same prompt on `FALLBACK_MODEL` and records the swap
-  (`task.modelSwaps`). This isn't a hypothetical — it has triggered on the
-  very first request of multiple test runs.
-- **Test detection** (`detectTestCommand`), in order:
-  1. `package.json` with a real `scripts.test` → `npm test`
-  2. `Package.swift` → `swift test`
-  3. `go.mod` → `go test ./...`
-  4. `Gemfile` → `bundle exec rspec`
-  5. `pytest.ini` / `pyproject.toml` / `setup.cfg` → `python3 -m pytest` (or
-     `python3 -m unittest discover` if `pytest` isn't actually installed)
-  6. Any `test_*.py` / `*_test.py` file in the repo root → `python3 -m unittest discover`
-  7. Otherwise: no test command detected, Testing stage is skipped (not
-     failed) and the task proceeds straight to Review.
-- **Git helpers**: thin wrappers around `git` via `execSync` — branch
-  creation (`checkout -b`, with a timestamp-suffixed retry if the branch name
-  collides), commit-if-dirty, and diff-against-base for the Review stage's
-  input.
-- **Fix-retry loop**: on test failure, `buildFixPrompt` feeds the actual test
-  output back to the agent (truncated to 3000 chars) and asks for a minimal
-  fix, not a rewrite. Up to `MAX_TEST_RETRIES` (2) attempts before Blocked.
-- **Review-fix retry loop**: on an `ISSUES` verdict, `buildReviewFixPrompt`
-  feeds the reviewer's findings back for one fix attempt
-  (`MAX_REVIEW_RETRIES = 1`), re-commits, **re-runs tests** (a review-driven
-  fix can break something tests already covered — if it does, the task goes
-  to Blocked rather than silently losing that regression), then re-reviews
-  once before proceeding to Done either way.
+- **OpenCode invocation**: `opencode run -m <model> --auto --dir <repoPath>
+  "<prompt>"`, spawned with `cwd` also set to the repo path and `stdin`
+  closed. `--auto` is required — without it, OpenCode can hang indefinitely
+  waiting for a permission approval that never arrives over a plain spawned
+  process (confirmed: an early version hung the full 5-minute timeout).
+  `--dir` is required defensively in addition to `cwd` — without it, a real
+  run once wrote files into the dashboard's own source tree instead of the
+  connected repo.
+- **Per-agent model + automatic free-model fallback**: each phase reads its
+  own configured model from `agentModels` (backed by
+  `dashboard/data/agent-models.json`, editable via Settings). If a call
+  fails with a rate-limit-shaped error on that agent's *configured* model
+  specifically, it swaps to `FALLBACK_MODEL` for the rest of that phase —
+  confirmed triggering on the very first request of multiple real runs, not
+  a hypothetical path.
+- **Test detection** (`detectTestCommand`): `package.json` → `npm test`;
+  `Package.swift` → `swift test`; `go.mod` → `go test ./...`; `Gemfile` →
+  `bundle exec rspec`; `pytest.ini`/`pyproject.toml`/`setup.cfg` → `pytest`
+  (or `unittest discover` if `pytest` isn't actually installed); any
+  `test_*.py`/`*_test.py` in the repo root → `unittest discover`; otherwise
+  Testing's execution step is skipped (not failed).
 - **Push / PR / Merge** (`pushBranch`, `createPullRequest`,
-  `mergePullRequest`): plain `git push` plus the `gh` CLI (`gh pr create`,
-  `gh pr merge --delete-branch`), requiring `gh` installed and authenticated.
-  Explicitly **not** wired into `runTask` — these only run from their own
-  HTTP endpoints, called only by a button click in the browser. `hasRemote()`
-  checks `git remote` is non-empty before attempting anything.
+  `mergePullRequest`, wrapped by `pushAndCreatePR`/`mergeExistingPR`): plain
+  `git push` plus the `gh` CLI, requiring `gh` installed and authenticated.
+  `syncLocalBranch` fast-forwards the local default branch after every merge
+  — without it, the next project would branch off stale content, which is
+  exactly what caused the `SF_PLAN.md` conflict mentioned above.
+- **Optional per-repo GitHub identity override** (`GITHUB_PAT_OVERRIDE` in
+  `.env`): lets `gh`/`git push` operate as a different GitHub account than
+  whatever `gh auth status` shows as globally active, via a per-command
+  token/header, never touching that global session. Built so this tool could
+  operate on a personal account's repo without ever touching a separate
+  client-project account's session — verified untouched before and after,
+  repeatedly.
 
 ## Architecture / layers
 
 ```
-Browser (kanban UI)
-   │  fetch() for repos/tasks, EventSource for live updates
+Browser (Coditas-branded board + detail/settings/report views)
+   │  fetch() for repos/tasks/models/agent-config, EventSource for live updates
    ▼
 Express HTTP + SSE layer   (server.js: app.get/post/delete, /events)
    │
    ▼
-Pipeline orchestration     (server.js: runTask, enqueueTask, repoQueues)
-   │  one queue per connected repo — tasks on the same repo run
-   │  sequentially (can't have two tasks fighting over one checkout);
-   │  different repos run concurrently
+Pipeline orchestration     (server.js: runTask + 6 phase functions, enqueueTask, repoQueues)
+   │  one queue per connected repo — projects on the same repo run
+   │  sequentially; different repos run concurrently
+   │  pause/resume via pendingResolvers Map, re-armed on server startup
    ▼
-┌─────────────┬─────────────────┬──────────────────┐
-│ OpenCode     │ Test runner      │ Git layer         │
-│ runner       │ (detect + run    │ (branch, commit,  │
-│ (+ fallback) │  shell command)  │  diff)            │
-└─────────────┴─────────────────┴──────────────────┘
+┌─────────────┬─────────────────┬──────────────────┬─────────────┐
+│ OpenCode     │ Test runner      │ Git layer         │ PDF/report   │
+│ runner       │ (detect + run    │ (branch, commit,  │ generation   │
+│ (+ fallback) │  shell command)  │  push/PR/merge)   │ (pdfkit)     │
+└─────────────┴─────────────────┴──────────────────┴─────────────┘
    │
    ▼
-Local filesystem: the connected repo + dashboard/data/*.json (task/repo state)
+Local filesystem: the connected repo + dashboard/data/*.json (repos/tasks/agent-models state)
 ```
 
-- **Frontend**: no framework — vanilla HTML/CSS/JS (`public/`). `app.js`
-  polls the REST API once on load, then stays live via a single `EventSource`
-  connection; `style.css` is a dark-themed kanban grid.
+- **Frontend**: vanilla HTML/CSS/JS, no framework (`public/`) — a
+  single-page app with four views (Dashboard, Project Detail, Settings,
+  Report) toggled client-side, live via one `EventSource` connection.
+  Coditas brand CSS variables/fonts/logo throughout, pulled from the
+  official brand guidelines, not invented.
 - **Backend**: a single Node.js file, `server.js` — Express for HTTP/static
   serving, `child_process.spawn`/`execSync` for every external process
-  (OpenCode, git, the repo's own test command), no database — state is two
-  flat JSON files (`data/repos.json`, `data/tasks.json`), reloaded into memory
-  on startup and rewritten on every mutation.
-- **Why this stack**: Node v24 and npm were already present and modern on
-  this machine; the alternative (Python) would have meant installing
-  packages into Xcode's bundled system Python rather than an isolated
-  `node_modules`, which was the deciding factor.
+  (OpenCode, git, gh, the repo's own test command), `pdfkit` for report
+  generation, no database — state is three flat JSON files
+  (`data/repos.json`, `data/tasks.json`, `data/agent-models.json`), reloaded
+  into memory on startup and rewritten on every mutation.
 
 ## Directory structure
 
 ```
 software-factory/
 ├── .claude/settings.local.json   — disables the Claude Code auto-mode
-│                                    classifier for this folder only (needed
-│                                    because writing an orchestration server
-│                                    that spawns processes/git commands trips
-│                                    the classifier's autonomous-execution
-│                                    check); gitignored, personal to this
-│                                    machine
-├── .env / .env.example           — OPENROUTER_API_KEY
+│                                    classifier for this folder only; gitignored
+├── .env / .env.example           — OPENROUTER_API_KEY, optional GITHUB_PAT_OVERRIDE
 ├── .gitignore
 ├── PLAN.md                       — the paper plan: agents / checks / status reporting
 ├── README.md                     — this file
 └── dashboard/
     ├── server.js                 — everything described above
-    ├── package.json
+    ├── package.json              — express, pdfkit
     └── public/
-        ├── index.html            — page shell, kanban columns, detail modal
-        ├── app.js                — fetch/SSE wiring, rendering, forms
-        └── style.css             — dark kanban theme
+        ├── index.html            — page shell: Dashboard / Detail / Settings / Report views
+        ├── app.js                — view switching, fetch/SSE wiring, rendering, forms
+        └── style.css             — Coditas-branded styling
     └── data/                     — runtime state, gitignored
         ├── repos.json
-        └── tasks.json
+        ├── tasks.json
+        └── agent-models.json
 ```
 
 ## Quickstart
@@ -207,63 +217,69 @@ npm start
 ```
 
 Open http://localhost:4747. Requires `OPENROUTER_API_KEY` in `.env` at this
-folder's root (copy `.env.example` and fill it in) — loaded by `server.js` on
-startup via a tiny hand-rolled parser (no `dotenv` dependency).
+folder's root (copy `.env.example` and fill it in).
 
 ## HTTP API
 
-| Method | Path             | Body                              | Notes |
+| Method | Path | Body | Notes |
 |---|---|---|---|
-| GET    | `/api/repos`     | —                                  | list connected repos |
-| POST   | `/api/repos`     | `{ repoPath, name? }`              | validates path exists and has `.git`; captures `defaultBranch` |
-| DELETE | `/api/repos/:id` | —                                  | removes from the dashboard's list only — never touches the filesystem |
-| GET    | `/api/tasks`     | —                                  | list tasks (log truncated to last 20 lines) |
-| GET    | `/api/tasks/:id` | —                                  | full task detail, including complete log |
-| POST   | `/api/tasks`     | `{ repoId, problemStatement }`     | creates and immediately starts the task |
-| POST   | `/api/tasks/:id/pr` | —                               | task must be `done`, no existing PR, repo must have a remote; pushes + `gh pr create` |
-| POST   | `/api/tasks/:id/merge` | —                             | task must already have a PR, not yet merged; `gh pr merge --delete-branch` |
-| GET    | `/events`        | —                                  | Server-Sent Events stream: `task-created`, `task-updated`, `log` |
+| GET | `/api/browse` | — | `?dir=<path>` lists real subdirectories server-side, flags git repos; defaults to home directory |
+| GET | `/api/repos` | — | list connected repos |
+| POST | `/api/repos` | `{ repoPath, name? }` | validates path exists and has `.git`; captures real `defaultBranch` |
+| DELETE | `/api/repos/:id` | — | removes from the dashboard's list only |
+| GET | `/api/tasks` | — | list projects (log truncated to last 20 lines) |
+| GET | `/api/tasks/:id` | — | full project detail, including complete log |
+| POST | `/api/tasks` | `{ repoId, problemStatement }` | creates and immediately starts the project |
+| POST | `/api/tasks/:id/answer` | `{ answer }` | resolves a pending Business Analyst clarification |
+| POST | `/api/tasks/:id/approve` | `{ approved, feedback? }` | resolves a pending plan approval; feedback triggers a revision round |
+| POST | `/api/tasks/:id/pr` | — | manual fallback — `runTask` already calls this automatically on Done |
+| POST | `/api/tasks/:id/merge` | — | manual fallback — `runTask` already calls this automatically right after |
+| GET | `/api/tasks/:id/report` | — | structured report JSON |
+| GET | `/api/tasks/:id/report.pdf` | — | generates and streams a real PDF via `pdfkit` |
+| GET | `/api/models` | — | live OpenRouter model catalog, flags `:free` vs. paid |
+| GET | `/api/agent-config` | — | current per-agent model assignments |
+| POST | `/api/agent-config` | `{ agent, model }` | update one agent's model |
+| GET | `/events` | — | Server-Sent Events: `task-created`, `task-updated`, `log` |
 
 ## Models
 
-Hardcoded as constants in `server.js` (`PRIMARY_MODEL` / `FALLBACK_MODEL`):
-- Primary: `openrouter/particle-ai/particle-1:free` — purpose-built for
-  agentic coding, full tool-calling support, 1M context.
-- Fallback: `openrouter/meta/muse-ember-1.1:free` — also tool-calling
-  capable, 1M context.
+Default model for all 6 agents (independently overridable via Settings):
+`openrouter/meta/muse-ember-1.1:free`, with automatic fallback to
+`openrouter/recursive/flint-v1.1:free` on rate-limit.
 
-Both were verified live against OpenRouter's actual `/api/v1/models` JSON
-endpoint (not the website, which doesn't always render cleanly for a
-text-fetch) on 2026-12-09. OpenRouter's free-model catalog changes often — if
-both stop working, re-check https://openrouter.ai/models?max_price=0 and
-update the two constants.
+(Previously `particle-ai/particle-1:free` as primary — pulled from
+OpenRouter's free tier entirely on 2026-12-10, confirmed live against their
+API, not just a rate limit. Swapped to the model that had already proven
+reliable across many real runs.) OpenRouter's free-model catalog changes
+often — the Settings page always reflects the live catalog, not a hardcoded
+list.
 
 ## Verified vs. not yet exercised
 
-Confirmed working end-to-end, through the real API, with real git/file
-side-effects independently checked (not just the agent's self-report):
-- Repo connect → task create → Coding → rate-limit → automatic fallback
-  swap → Testing (npm, auto-detected) → Review (real verdict) → Done
-- Branch-per-task isolation, correct default-branch base even after a prior
-  task crashed mid-run
-- Fix-retry loop (a task that failed Testing on attempt 1, got the failure
-  fed back, and passed on attempt 2)
-- Review-gate loop's non-retry path (`CLEAN` verdict on first pass proceeds
-  straight to Done with the new code in place, no regression)
-- `POST /api/tasks/:id/pr`'s no-remote error path, and `POST
-  /api/tasks/:id/merge`'s no-PR error path — both return a clear 400
+Confirmed working end-to-end through real execution — not just code review:
+- Full 6-phase pipeline on a real project, including a genuine Business
+  Analyst clarifying question and a plan **rejection + revision** round
+  where the revised plan was confirmed to actually incorporate the feedback
+  (visible in real git history: `plan (round 1)`, `plan (round 2)` commits)
+- Automatic Push → PR → Merge against a real GitHub repo
+  (`chetan-coditas/ai-software-factory_cg`), independently verified via
+  `gh pr view` (`state: MERGED`), with the `chetan-allhealth` identity
+  confirmed untouched throughout
+- The server-restart resumability fix, against a real project that was
+  genuinely stuck (not synthetic) after a restart
+- The `SF_PLAN_<slug>.md`-per-project fix for the merge-conflict bug it was
+  built to prevent, confirmed via a clean automatic merge on the next run
+- PDF report generation, including catching and fixing a real glyph
+  rendering bug (`→` rendered as mojibake under PDFKit's default font)
+- Node and Python test-detection paths; the `/api/browse` folder picker
+  against real directories
 
-Implemented but **not yet exercised against a real repo**:
-- Swift, Go, Ruby, and Python test-detection paths (only the Node/`npm test`
-  path has been proven)
-- The Blocked state's actual UI treatment under sustained real failures
-  (only triggered and inspected via the API so far)
-- The review-gate's actual retry path (an `ISSUES` verdict triggering the
-  fix-and-re-review cycle) — every real test run so far has come back
-  `CLEAN` on the first pass, so the retry branch is implemented and read
-  through carefully, but not yet observed firing for real
-- The **real success path** of Push/PR/Merge — pushing an actual branch,
-  opening a real PR, and merging it. Testing this needs a repo with a real
-  GitHub remote, which the throwaway scratch repos used so far deliberately
-  don't have. This is also, by design, not something to trigger without you
-  directly choosing a real repo and clicking the buttons yourself.
+Implemented but **not yet exercised for real**:
+- Swift, Go, and Ruby test-detection paths
+- The Business Analyst's clarification-round cap and the Architect's
+  revision-round cap actually being hit (every real run so far resolved
+  well before the cap)
+- The Settings page's paid-model warning banner, visually (the underlying
+  `free` flag from `/api/models` is confirmed correct; the UI behavior
+  hasn't been clicked through in a real browser by the agent building it —
+  only verified by the end user)

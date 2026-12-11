@@ -1,9 +1,13 @@
 const state = {
   repos: [],
   tasks: new Map(),
+  models: [],
+  agentConfig: [],
+  currentView: 'dashboard',
+  currentTaskId: null,
 };
 
-const STAGES = ['queued', 'plan', 'coding', 'testing', 'review', 'done', 'blocked', 'error'];
+const PHASE_ORDER = ['businessAnalyst', 'architect', 'development', 'testing', 'codeReview', 'documentation'];
 
 function $(sel) { return document.querySelector(sel); }
 
@@ -16,6 +20,35 @@ async function api(path, opts) {
   if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
   return data;
 }
+
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str == null ? '' : String(str);
+  return div.innerHTML;
+}
+
+// ---------- view switching ----------
+
+function showView(view) {
+  state.currentView = view;
+  for (const el of document.querySelectorAll('.view')) {
+    el.classList.toggle('hidden', el.id !== `view-${view}`);
+  }
+  for (const link of document.querySelectorAll('.nav-link')) {
+    link.classList.toggle('active', link.dataset.view === view);
+  }
+}
+
+document.querySelectorAll('.nav-link').forEach((link) => {
+  link.addEventListener('click', (e) => {
+    e.preventDefault();
+    showView(link.dataset.view);
+    if (link.dataset.view === 'settings') loadSettings();
+  });
+});
+
+$('#back-to-dashboard').onclick = () => showView('dashboard');
+$('#back-from-report').onclick = () => showView('detail');
 
 // ---------- repos ----------
 
@@ -75,53 +108,190 @@ $('#repo-form').addEventListener('submit', async (e) => {
   }
 });
 
-// ---------- tasks ----------
+// ---------- folder browser modal ----------
+// A plain file input can't give us an absolute path (browsers deliberately
+// hide it), so this browses server-side instead — the dashboard already has
+// full local filesystem access for everything else it does.
+
+let browserCurrentPath = null;
+
+async function openFolderBrowser() {
+  $('#folder-browser-overlay').classList.remove('hidden');
+  await browseTo(null); // null -> server default (home directory)
+}
+
+function closeFolderBrowser() {
+  $('#folder-browser-overlay').classList.add('hidden');
+}
+
+async function browseTo(dir) {
+  const list = $('#folder-browser-list');
+  list.innerHTML = '<div class="folder-browser-empty">Loading...</div>';
+  try {
+    const qs = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+    const data = await api(`/api/browse${qs}`);
+    browserCurrentPath = data.path;
+    renderFolderBrowser(data);
+  } catch (err) {
+    list.innerHTML = `<div class="folder-browser-empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderFolderBrowser(data) {
+  $('#folder-browser-path').textContent = data.path;
+  const list = $('#folder-browser-list');
+  list.innerHTML = '';
+
+  if (data.parent) {
+    const up = document.createElement('div');
+    up.className = 'folder-row folder-up';
+    up.innerHTML = `<span class="folder-icon">&uarr;</span><span>.. (up one level)</span>`;
+    up.onclick = () => browseTo(data.parent);
+    list.appendChild(up);
+  }
+
+  if (data.entries.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'folder-browser-empty';
+    empty.textContent = 'No subfolders here.';
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const entry of data.entries) {
+    const row = document.createElement('div');
+    row.className = 'folder-row';
+    row.innerHTML = `
+      <span class="folder-icon">&#128193;</span>
+      <span>${escapeHtml(entry.name)}</span>
+      ${entry.isGitRepo ? '<span class="git-badge">git repo</span>' : ''}
+    `;
+    row.onclick = () => browseTo(entry.path);
+    list.appendChild(row);
+  }
+}
+
+$('#browse-folder-btn').onclick = openFolderBrowser;
+$('#folder-browser-close').onclick = closeFolderBrowser;
+$('#folder-browser-cancel').onclick = closeFolderBrowser;
+$('#folder-browser-select').onclick = () => {
+  if (browserCurrentPath) {
+    $('#repo-path').value = browserCurrentPath;
+  }
+  closeFolderBrowser();
+};
+
+// ---------- projects (tasks) ----------
 
 function repoName(repoId) {
   const r = state.repos.find((x) => x.id === repoId);
   return r ? r.name : '(unknown repo)';
 }
 
+function statusBadgeClass(stage) {
+  if (stage === 'done') return 'status-done';
+  if (stage === 'blocked' || stage === 'error') return 'status-blocked';
+  if (stage === 'awaiting_clarification' || stage === 'awaiting_approval') return 'status-awaiting';
+  return 'status-active';
+}
+
+function statusLabel(stage) {
+  const labels = {
+    queued: 'Queued',
+    businessAnalysis: 'Business Analysis',
+    awaiting_clarification: 'Awaiting Answer',
+    architecture: 'Architecture',
+    awaiting_approval: 'Awaiting Approval',
+    development: 'Development',
+    testing: 'Testing',
+    codeReview: 'Code Review',
+    documentation: 'Documentation',
+    done: 'Done',
+    blocked: 'Blocked',
+    error: 'Error',
+  };
+  return labels[stage] || stage;
+}
+
+function phasesCompleteCount(task) {
+  return (task.phases || []).filter((p) => p.status === 'complete').length;
+}
+
+function currentActivePhase(task) {
+  return (task.phases || []).find((p) => p.status === 'active');
+}
+
+// Phases are the dashboard's columns. awaiting_clarification/awaiting_approval
+// fold into their owning phase's column (Business Analyst / Architect) rather
+// than getting separate columns — the card itself is highlighted instead, so
+// "needs your input" stays visible without fragmenting the board further.
+const BOARD_COLUMNS = [
+  { key: 'businessAnalyst', label: 'Business Analyst', stages: ['queued', 'businessAnalysis', 'awaiting_clarification'] },
+  { key: 'architect', label: 'Architect', stages: ['architecture', 'awaiting_approval'] },
+  { key: 'development', label: 'Development', stages: ['development'] },
+  { key: 'testing', label: 'Testing', stages: ['testing'] },
+  { key: 'codeReview', label: 'Code Review', stages: ['codeReview'] },
+  { key: 'documentation', label: 'Documentation', stages: ['documentation'] },
+  { key: 'done', label: 'Done', stages: ['done'] },
+  { key: 'blocked', label: 'Blocked', stages: ['blocked'] },
+  { key: 'error', label: 'Error', stages: ['error'] },
+];
+
 function cardHtml(task) {
+  const total = (task.phases || []).length || 6;
+  const complete = phasesCompleteCount(task);
+  const pct = Math.round((complete / total) * 100);
+  const needsInput = task.stage === 'awaiting_clarification' || task.stage === 'awaiting_approval';
   const excerpt = task.problemStatement.length > 70 ? task.problemStatement.slice(0, 70) + '...' : task.problemStatement;
-  const badges = [];
-  badges.push(`<span class="badge">${escapeHtml(repoName(task.repoId))}</span>`);
-  if (task.modelSwaps) badges.push(`<span class="badge model-swap">fallback model</span>`);
-  if (task.reviewResult && task.reviewResult.verdict === 'CLEAN') badges.push(`<span class="badge verdict-clean">review clean</span>`);
-  if (task.reviewResult && task.reviewResult.verdict === 'ISSUES') badges.push(`<span class="badge verdict-issues">review flagged</span>`);
-  if (task.stage === 'blocked') badges.push(`<span class="badge blocked">${escapeHtml(task.blockedReason || 'blocked')}</span>`);
-  if (task.stage === 'error') badges.push(`<span class="badge error-badge">error</span>`);
-  if (task.prStatus === 'merged') badges.push(`<span class="badge pr-merged">merged</span>`);
-  else if (task.prStatus === 'open') badges.push(`<span class="badge pr-open">PR open</span>`);
 
   const div = document.createElement('div');
-  div.className = 'card';
-  div.dataset.taskId = task.id;
+  div.className = `project-card${needsInput ? ' needs-input' : ''}`;
   div.innerHTML = `
-    <span class="slug">${escapeHtml(task.slug)}</span>
-    <span class="excerpt">${escapeHtml(excerpt)}</span>
-    <span class="badges">${badges.join('')}</span>
+    <div class="project-card-header">
+      <span class="project-slug">${escapeHtml(task.slug)}</span>
+      ${needsInput ? `<span class="status-badge status-awaiting">${task.stage === 'awaiting_clarification' ? 'Needs Answer' : 'Needs Approval'}</span>` : ''}
+      ${task.stage === 'error' || task.stage === 'blocked' ? `<span class="status-badge status-blocked">${escapeHtml(statusLabel(task.stage))}</span>` : ''}
+    </div>
+    <p class="project-problem">${escapeHtml(excerpt)}</p>
+    <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+    <div class="project-card-footer">${escapeHtml(repoName(task.repoId))}</div>
   `;
   div.onclick = () => openDetail(task.id);
   return div;
 }
 
 function renderBoard() {
-  for (const stage of STAGES) {
-    const col = document.querySelector(`.column[data-stage="${stage}"] .cards`);
-    col.innerHTML = '';
-  }
+  const container = $('#project-board');
+  container.innerHTML = '';
   const sorted = [...state.tasks.values()].sort((a, b) => b.updatedAt - a.updatedAt);
-  for (const task of sorted) {
-    const stage = STAGES.includes(task.stage) ? task.stage : 'queued';
-    const col = document.querySelector(`.column[data-stage="${stage}"] .cards`);
-    if (col) col.appendChild(cardHtml(task));
+
+  if (sorted.length === 0) {
+    container.innerHTML = '<p class="section-subtitle">No projects yet — connect a repo and start one above.</p>';
+    return;
+  }
+
+  for (const col of BOARD_COLUMNS) {
+    const itemsInColumn = sorted.filter((t) => col.stages.includes(t.stage));
+    const colDiv = document.createElement('div');
+    colDiv.className = `board-column column-${col.key}`;
+    colDiv.innerHTML = `
+      <div class="board-column-header">
+        <span class="board-column-title">${escapeHtml(col.label)}</span>
+        <span class="board-column-count">${itemsInColumn.length}</span>
+      </div>
+      <div class="board-column-cards"></div>
+    `;
+    const cardsEl = colDiv.querySelector('.board-column-cards');
+    for (const task of itemsInColumn) {
+      cardsEl.appendChild(cardHtml(task));
+    }
+    container.appendChild(colDiv);
   }
 }
 
 async function loadTasks() {
-  const tasks = await api('/api/tasks');
-  state.tasks = new Map(tasks.map((t) => [t.id, t]));
+  const list = await api('/api/tasks');
+  state.tasks = new Map(list.map((t) => [t.id, t]));
   renderBoard();
 }
 
@@ -144,52 +314,128 @@ $('#task-form').addEventListener('submit', async (e) => {
   }
 });
 
-// ---------- detail panel ----------
-
-let detailTaskId = null;
-const detailLogBuffer = [];
+// ---------- project detail ----------
 
 async function openDetail(taskId) {
-  detailTaskId = taskId;
+  state.currentTaskId = taskId;
   const task = await api(`/api/tasks/${taskId}`);
+  state.tasks.set(task.id, task);
   renderDetail(task);
-  $('#detail-overlay').classList.remove('hidden');
+  showView('detail');
 }
 
 function renderDetail(task) {
   $('#detail-title').textContent = task.slug;
   $('#detail-meta').textContent =
-    `Repo: ${repoName(task.repoId)}\nStage: ${task.stage}\nModel: ${task.modelUsed}${task.modelSwaps ? ` (swapped ${task.modelSwaps}x)` : ''}\nBranch: ${task.branch || '-'}\n\nProblem statement:\n${task.problemStatement}`;
+    `Repo: ${repoName(task.repoId)}\nStatus: ${statusLabel(task.stage)}\nBranch: ${task.branch || '-'}${task.modelSwaps ? `\nModel swaps: ${task.modelSwaps}` : ''}\n\nProblem statement:\n${task.problemStatement}`;
+
+  renderClarificationBox(task);
+  renderApprovalBox(task);
+  renderPhaseTimeline(task);
+  renderDoneBox(task);
+  renderDecisionLog(task);
+
   $('#detail-log').textContent = (task.log || []).map((l) => l.text).join('');
   $('#detail-log').scrollTop = $('#detail-log').scrollHeight;
 
-  const testEl = $('#detail-test');
-  if (task.testResult) {
-    if (task.testResult.skipped) {
-      testEl.textContent = 'Testing: skipped (no test command detected)';
-    } else {
-      testEl.textContent = `Testing ($ ${task.testResult.command}) — exit ${task.testResult.code}\n${task.testResult.output || ''}`;
-    }
-  } else {
-    testEl.textContent = '';
-  }
-
-  const reviewEl = $('#detail-review');
-  if (task.reviewResult) {
-    reviewEl.textContent = `Review verdict: ${task.reviewResult.verdict}\n\n${task.reviewResult.findings || ''}`;
-  } else {
-    reviewEl.textContent = '';
-  }
-
-  const planEl = $('#detail-plan');
-  if (task.planResult) {
-    planEl.textContent = `Approach: ${task.planResult.approach || '(unparsed)'}\nRisk: ${task.planResult.risk || '(unparsed)'}`;
-  } else {
-    planEl.textContent = '';
-  }
-
-  renderDecisionLog(task);
   renderPrActions(task);
+}
+
+function renderClarificationBox(task) {
+  const box = $('#clarification-box');
+  if (task.stage === 'awaiting_clarification' && task.pendingQuestion) {
+    box.classList.remove('hidden');
+    $('#clarification-question').textContent = task.pendingQuestion;
+    $('#clarification-answer').value = '';
+  } else {
+    box.classList.add('hidden');
+  }
+}
+
+$('#submit-answer').onclick = async () => {
+  const answer = $('#clarification-answer').value.trim();
+  if (!answer) return;
+  const btn = $('#submit-answer');
+  btn.disabled = true;
+  try {
+    await api(`/api/tasks/${state.currentTaskId}/answer`, { method: 'POST', body: JSON.stringify({ answer }) });
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+function renderApprovalBox(task) {
+  const box = $('#approval-box');
+  if (task.stage === 'awaiting_approval' && task.planResult) {
+    box.classList.remove('hidden');
+    $('#approval-plan').textContent = task.planResult.raw || '(no plan content)';
+    $('#approval-feedback').value = '';
+  } else {
+    box.classList.add('hidden');
+  }
+}
+
+$('#approve-plan').onclick = async () => {
+  const btn = $('#approve-plan');
+  btn.disabled = true;
+  try {
+    await api(`/api/tasks/${state.currentTaskId}/approve`, { method: 'POST', body: JSON.stringify({ approved: true }) });
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('#reject-plan').onclick = async () => {
+  const feedback = $('#approval-feedback').value.trim();
+  if (!feedback) {
+    alert('Please describe what should change.');
+    return;
+  }
+  const btn = $('#reject-plan');
+  btn.disabled = true;
+  try {
+    await api(`/api/tasks/${state.currentTaskId}/approve`, { method: 'POST', body: JSON.stringify({ approved: false, feedback }) });
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+function renderPhaseTimeline(task) {
+  const container = $('#phase-timeline');
+  container.innerHTML = '';
+  const phases = task.phases && task.phases.length ? task.phases : PHASE_ORDER.map((name) => ({ name, agent: name, status: 'pending', model: null }));
+  for (const phase of phases) {
+    const div = document.createElement('div');
+    div.className = `phase-item phase-${phase.status}`;
+    div.innerHTML = `
+      <span class="phase-dot phase-${phase.status}"></span>
+      <div class="phase-info">
+        <div class="phase-agent">${escapeHtml(phase.agent)}</div>
+        ${phase.model ? `<div class="phase-model">${escapeHtml(phase.model)}</div>` : ''}
+      </div>
+      <span class="phase-status-label">${escapeHtml(phase.status)}</span>
+    `;
+    container.appendChild(div);
+  }
+}
+
+function renderDoneBox(task) {
+  const box = $('#done-box');
+  if (task.stage === 'done') {
+    box.classList.remove('hidden');
+    $('#view-report-link').onclick = (e) => {
+      e.preventDefault();
+      openReport(task.id);
+    };
+  } else {
+    box.classList.add('hidden');
+  }
 }
 
 function renderDecisionLog(task) {
@@ -197,7 +443,7 @@ function renderDecisionLog(task) {
   el.innerHTML = '';
   const entries = task.decisionLog || [];
   if (entries.length === 0) {
-    el.innerHTML = '<span class="excerpt">No decisions recorded yet.</span>';
+    el.innerHTML = '<span class="section-subtitle">No decisions recorded yet.</span>';
     return;
   }
   for (const entry of entries) {
@@ -223,9 +469,7 @@ function renderPrActions(task) {
     el.appendChild(errEl);
   }
 
-  if (task.stage !== 'done') {
-    return; // PR/merge actions only make sense once the pipeline reached Done
-  }
+  if (task.stage !== 'done') return;
 
   if (!task.prUrl) {
     const btn = document.createElement('button');
@@ -237,7 +481,6 @@ function renderPrActions(task) {
       try {
         const updated = await api(`/api/tasks/${task.id}/pr`, { method: 'POST' });
         state.tasks.set(updated.id, updated);
-        renderBoard();
         renderDetail(updated);
       } catch (err) {
         alert(err.message);
@@ -266,13 +509,12 @@ function renderPrActions(task) {
     mergeBtn.className = 'merge-btn';
     mergeBtn.textContent = 'Merge PR';
     mergeBtn.onclick = async () => {
-      if (!confirm(`This will merge PR #${task.prNumber} into "${task.baseBranch}" on the remote. This is hard to undo. Continue?`)) return;
+      if (!confirm(`This will merge PR #${task.prNumber} into "${task.baseBranch}" on the remote. Continue?`)) return;
       mergeBtn.disabled = true;
       mergeBtn.textContent = 'Merging...';
       try {
         const updated = await api(`/api/tasks/${task.id}/merge`, { method: 'POST' });
         state.tasks.set(updated.id, updated);
-        renderBoard();
         renderDetail(updated);
       } catch (err) {
         alert(err.message);
@@ -284,10 +526,138 @@ function renderPrActions(task) {
   }
 }
 
-$('#detail-close').onclick = () => {
-  $('#detail-overlay').classList.add('hidden');
-  detailTaskId = null;
-};
+// ---------- settings ----------
+
+async function loadSettings() {
+  const [models, config] = await Promise.all([api('/api/models'), api('/api/agent-config')]);
+  state.models = models;
+  state.agentConfig = config.agents;
+  renderSettings();
+}
+
+function renderSettings() {
+  const container = $('#agent-config-list');
+  container.innerHTML = '';
+  const freeModels = state.models.filter((m) => m.free);
+  const paidModels = state.models.filter((m) => !m.free);
+
+  for (const agent of state.agentConfig) {
+    const row = document.createElement('div');
+    row.className = 'agent-config-row';
+
+    const select = document.createElement('select');
+    const freeGroup = document.createElement('optgroup');
+    freeGroup.label = 'Free models';
+    for (const m of freeModels) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = m.name || m.id;
+      if (m.id === agent.model) opt.selected = true;
+      freeGroup.appendChild(opt);
+    }
+    select.appendChild(freeGroup);
+
+    const paidGroup = document.createElement('optgroup');
+    paidGroup.label = 'Paid models (requires API credits)';
+    for (const m of paidModels.slice(0, 40)) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = m.name || m.id;
+      if (m.id === agent.model) opt.selected = true;
+      paidGroup.appendChild(opt);
+    }
+    select.appendChild(paidGroup);
+
+    const warning = document.createElement('div');
+    warning.className = 'paid-warning hidden';
+    warning.textContent = 'This model requires a paid API and may incur charges. Only save if you intend to use your own OpenRouter credits.';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.className = 'btn-primary';
+    saveBtn.textContent = 'Save';
+
+    select.onchange = () => {
+      const selectedModel = state.models.find((m) => m.id === select.value);
+      warning.classList.toggle('hidden', !selectedModel || selectedModel.free);
+    };
+
+    saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      try {
+        await api('/api/agent-config', { method: 'POST', body: JSON.stringify({ agent: agent.key, model: select.value }) });
+        $('#agent-config-error').textContent = '';
+      } catch (err) {
+        $('#agent-config-error').textContent = err.message;
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+
+    const label = document.createElement('span');
+    label.className = 'agent-label';
+    label.textContent = agent.label;
+
+    row.appendChild(label);
+    row.appendChild(select);
+    row.appendChild(saveBtn);
+    row.appendChild(warning);
+    container.appendChild(row);
+  }
+}
+
+// ---------- report ----------
+
+async function openReport(taskId) {
+  const report = await api(`/api/tasks/${taskId}/report`);
+  renderReport(report, taskId);
+  showView('report');
+}
+
+function renderReport(report, taskId) {
+  $('#download-pdf-link').href = `/api/tasks/${taskId}/report.pdf`;
+  const container = $('#report-content');
+  container.innerHTML = '';
+
+  function section(title, bodyText) {
+    const div = document.createElement('div');
+    div.className = 'report-section';
+    div.innerHTML = `<h3>${escapeHtml(title)}</h3><div class="report-body"></div>`;
+    div.querySelector('.report-body').textContent = bodyText || '(none)';
+    container.appendChild(div);
+  }
+
+  section('1. Project Overview', `Repository: ${report.projectOverview.repo || 'N/A'}\nStatus: ${report.projectOverview.status}`);
+  section('2. Original Requirements', report.projectOverview.problemStatement);
+
+  const clarText = report.clarifications.length
+    ? report.clarifications.map((c, i) => `Q${i + 1}: ${c.question}\nA${i + 1}: ${c.answer}`).join('\n\n')
+    : 'No clarifying questions were needed.';
+  section('3. Clarifications & Decisions (Plan Mode)', clarText);
+
+  section('4. Execution Plan', report.planApproval ? `Approval status: ${report.planApproval.status} (${report.planApproval.round} revision round(s))` : 'N/A');
+
+  const phasesText = report.phases.map((p) => `${p.agent} — ${p.status}${p.model ? ` — model: ${p.model}` : ''}`).join('\n');
+  section('5. Phase Details', phasesText);
+
+  section('6. Architecture & Technical Decisions', report.planApproval ? report.planApproval.architectureDoc : 'N/A');
+
+  const devPhase = report.phases.find((p) => p.name === 'development');
+  section('7. Development Summary', devPhase ? devPhase.output : 'N/A');
+
+  section(
+    '8. Testing Performed & Results',
+    report.testResult
+      ? report.testResult.skipped
+        ? 'Skipped — no test command detected.'
+        : `Command: ${report.testResult.command}\nExit code: ${report.testResult.code}\n\n${report.testResult.output}`
+      : 'N/A'
+  );
+
+  section('9. Code Review Findings & Resolutions', report.reviewResult ? `Verdict: ${report.reviewResult.verdict}\n\n${report.reviewResult.findings}` : 'N/A');
+  section('10. Documentation Summary', report.documentation || 'N/A');
+  section('11. Pending Issues / Limitations', report.pendingIssuesOrLimitations || 'None identified.');
+  section('12. Final Completion Status', `${report.finalStatus}${report.pr.url ? ` — PR: ${report.pr.url} (${report.pr.status})` : ''}`);
+}
 
 // ---------- live updates (SSE) ----------
 
@@ -297,12 +667,12 @@ function connectEvents() {
     const { event, data } = JSON.parse(e.data);
     if (event === 'task-created' || event === 'task-updated') {
       state.tasks.set(data.id, data);
-      renderBoard();
-      if (detailTaskId === data.id) {
+      if (state.currentView === 'dashboard') renderBoard();
+      if (state.currentView === 'detail' && state.currentTaskId === data.id) {
         api(`/api/tasks/${data.id}`).then(renderDetail);
       }
     } else if (event === 'log') {
-      if (detailTaskId === data.taskId) {
+      if (state.currentView === 'detail' && state.currentTaskId === data.taskId) {
         const logEl = $('#detail-log');
         logEl.textContent += data.text;
         logEl.scrollTop = logEl.scrollHeight;
@@ -312,12 +682,6 @@ function connectEvents() {
   es.onerror = () => {
     // browser auto-reconnects EventSource; nothing to do here.
   };
-}
-
-function escapeHtml(str) {
-  const div = document.createElement('div');
-  div.textContent = str == null ? '' : String(str);
-  return div.innerHTML;
 }
 
 (async function init() {
