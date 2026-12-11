@@ -380,11 +380,10 @@ function openRemoveDialog(task) {
   removeTarget = task;
   $('#remove-slug').textContent = task.slug;
   $('#remove-branch-name').textContent = task.branch || '(none)';
-  $('#remove-drop-branch').checked = false;
   $('#remove-error').textContent = '';
   const btn = $('#remove-confirm');
   btn.disabled = false;
-  btn.textContent = 'Remove';
+  btn.textContent = 'Remove card';
   $('#remove-overlay').classList.remove('hidden');
 }
 
@@ -402,29 +401,24 @@ $('#remove-overlay').onclick = (e) => {
 $('#remove-confirm').onclick = async () => {
   if (!removeTarget) return;
   const task = removeTarget;
-  const dropBranch = $('#remove-drop-branch').checked;
   const btn = $('#remove-confirm');
   const err = $('#remove-error');
   btn.disabled = true;
   btn.textContent = 'Removing...';
   err.textContent = '';
   try {
-    const result = await apiWithTimeout(
-      `/api/tasks/${task.id}?deleteBranch=${dropBranch}`,
-      { method: 'DELETE' },
-      20000
-    );
+    // deleteBranch=false always: this control clears the card and nothing
+    // else. Deleting a branch is a different act with a different blast
+    // radius, and it should not hide behind a tidy-up.
+    await apiWithTimeout(`/api/tasks/${task.id}?deleteBranch=false`, { method: 'DELETE' }, 20000);
     state.tasks.delete(task.id);
     closeRemoveDialog();
     renderBoard();
-    if (dropBranch && result.branch && !result.branchDeleted) {
-      alert(`Project removed. Branch ${result.branch} was kept: ${result.branchKeptReason || 'it holds unmerged commits'}.`);
-    }
   } catch (e) {
     // Never leave the button sitting on "Removing..." with no explanation.
     err.textContent = e.message;
     btn.disabled = false;
-    btn.textContent = 'Remove';
+    btn.textContent = 'Remove card';
   }
 };
 
@@ -597,30 +591,21 @@ function renderDeleteRow(task) {
 
   const btn = $('#delete-project');
   const err = $('#delete-project-error');
-  const dropBranchEl = $('#delete-project-branch');
   err.textContent = '';
-  dropBranchEl.checked = false;
   $('#delete-project-branch-name').textContent = task.branch || '(none)';
   btn.onclick = async () => {
-    const dropBranch = dropBranchEl.checked;
-    const branchLine = dropBranch
-      ? `Its branch ${task.branch || '(none)'} will also be deleted, unless it holds unmerged commits.`
-      : `Its branch ${task.branch || '(none)'} will be kept.`;
-    if (!confirm(`Delete "${task.slug}"?\n\n${branchLine}\n\nThis cannot be undone.`)) return;
+    if (!confirm(`Remove the card for "${task.slug}"?\n\nIt disappears from the dashboard. Branch ${task.branch || '(none)'}, its commits and any pull request are left alone.`)) return;
     btn.disabled = true;
-    btn.textContent = 'Deleting...';
+    btn.textContent = 'Removing...';
     try {
-      const result = await apiWithTimeout(`/api/tasks/${task.id}?deleteBranch=${dropBranch}`, { method: 'DELETE' }, 20000);
+      await apiWithTimeout(`/api/tasks/${task.id}?deleteBranch=false`, { method: 'DELETE' }, 20000);
       state.tasks.delete(task.id);
       showView('dashboard');
       renderBoard();
-      if (dropBranch && result.branch && !result.branchDeleted) {
-        alert(`Project deleted. Branch ${result.branch} was kept: ${result.branchKeptReason || 'it holds unmerged commits'}.`);
-      }
     } catch (e) {
       err.textContent = e.message;
       btn.disabled = false;
-      btn.textContent = 'Delete this project';
+      btn.textContent = 'Remove this card';
     }
   };
 }

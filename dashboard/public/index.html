@@ -110,12 +110,8 @@
       </div>
 
       <div id="delete-project-row" class="delete-row hidden">
-        <button id="delete-project" class="btn-danger">Delete this project</button>
-        <label class="delete-branch-opt">
-          <input type="checkbox" id="delete-project-branch">
-          <span>Also delete its branch <code id="delete-project-branch-name"></code></span>
-        </label>
-        <span class="delete-hint">The branch is kept unless you tick the box, and is kept regardless if it holds unmerged commits.</span>
+        <button id="delete-project" class="btn-danger">Remove this card</button>
+        <span class="delete-hint">Clears it from the dashboard only. The branch <code id="delete-project-branch-name"></code>, its commits and any pull request are left exactly as they are.</span>
         <div id="delete-project-error" class="error"></div>
       </div>
     </section>
@@ -162,21 +158,21 @@
   <div id="remove-overlay" class="overlay hidden">
     <div class="remove-dialog">
       <div class="remove-dialog-header">
-        <h3>Remove project?</h3>
+        <h3>Remove this card?</h3>
         <button class="close-btn" id="remove-cancel-x" type="button" aria-label="Cancel">&times;</button>
       </div>
       <div class="remove-dialog-body">
         <p class="remove-dialog-name" id="remove-slug"></p>
-        <label class="remove-branch-opt">
-          <input type="checkbox" id="remove-drop-branch">
-          <span>Also delete its branch <code id="remove-branch-name"></code></span>
-        </label>
-        <p class="remove-dialog-hint">The branch is kept unless you tick the box. A branch holding unmerged commits is kept either way.</p>
+        <p class="remove-dialog-hint">
+          This clears the card from the dashboard. The work itself is untouched:
+          branch <code id="remove-branch-name"></code>, its commits and any pull
+          request all stay.
+        </p>
         <div id="remove-error" class="error"></div>
       </div>
       <div class="remove-dialog-actions">
         <button id="remove-cancel" class="btn-secondary" type="button">Cancel</button>
-        <button id="remove-confirm" class="btn-danger" type="button">Remove</button>
+        <button id="remove-confirm" class="btn-danger" type="button">Remove card</button>
       </div>
     </div>
   </div>
