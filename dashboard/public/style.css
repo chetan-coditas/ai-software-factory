@@ -538,53 +538,21 @@ main { width: 100%; padding: 20px 16px; }
 
 /* ---------- one repo at a time ---------- */
 
-.board-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  margin-top: 28px;
-}
+.board-head { margin-top: 28px; }
 
 .section-title-repo {
   color: var(--coditas-violet);
   font-weight: 700;
 }
 
-.repo-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+/* The repo list is where a repo is picked, so its rows read as selectable
+   and the active one is marked. */
+.repo-list li { cursor: pointer; }
 
-.repo-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  background: white;
-  border: 1px solid var(--coditas-grey-2);
-  color: var(--coditas-grey-1);
-  font: 500 0.85rem/1 var(--coditas-font-body);
-  padding: 8px 14px;
-  border-radius: 999px;
-  cursor: pointer;
+.repo-list li.repo-active {
+  border-left: 3px solid var(--coditas-violet);
+  background: var(--coditas-grey-3);
 }
-
-.repo-tab:hover { border-color: var(--coditas-violet); color: var(--coditas-violet); }
-
-.repo-tab.active {
-  background: var(--coditas-violet);
-  border-color: var(--coditas-violet);
-  color: white;
-}
-
-.repo-tab-count {
-  font-size: 0.72rem;
-  background: rgba(0, 0, 0, 0.12);
-  border-radius: 999px;
-  padding: 2px 7px;
-}
-
-.repo-tab.active .repo-tab-count { background: rgba(255, 255, 255, 0.25); }
-
-.repo-list li.repo-active { border-left: 3px solid var(--coditas-violet); }
 
 .card-finish {
   margin-left: auto;

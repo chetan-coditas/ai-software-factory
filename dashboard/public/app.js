@@ -74,7 +74,7 @@ $('#back-from-report').onclick = () => showView('detail');
 // ---------- repos ----------
 
 function renderRepos() {
-  renderRepoTabs();
+  renderBoardRepoName();
   const list = $('#repo-list');
   list.innerHTML = '';
   const select = $('#task-repo');
@@ -95,9 +95,12 @@ function renderRepos() {
     const li = document.createElement('li');
     li.className = repo.id === state.activeRepoId ? 'repo-active' : '';
     li.innerHTML = `<span><strong>${escapeHtml(repo.name)}</strong><span class="repo-path">${escapeHtml(repo.path)}</span></span>`;
+    li.onclick = () => setActiveRepo(repo.id);
     const btn = document.createElement('button');
     btn.textContent = 'Disconnect';
-    btn.onclick = async () => {
+    btn.onclick = async (e) => {
+      // Without this the click also selects the repo being removed.
+      e.stopPropagation();
       await api(`/api/repos/${repo.id}`, { method: 'DELETE' });
       await loadRepos();
     };
@@ -434,15 +437,17 @@ function setActiveRepo(repoId) {
   // once rather than in two places that can disagree.
   const select = $('#task-repo');
   if (select && repoId) select.value = repoId;
-  renderRepoTabs();
+  renderBoardRepoName();
   renderBoard();
 }
 
-function renderRepoTabs() {
-  const tabs = $('#repo-tabs');
+// The heading is the whole indication of which repo the board is showing.
+// A separate row of repo pills beside it said the same thing twice.
+// Switching happens where the repos already are: the Connected Repositories
+// list, and the New Project dropdown.
+function renderBoardRepoName() {
   const nameEl = $('#board-repo-name');
-  if (!tabs) return;
-  tabs.innerHTML = '';
+  if (!nameEl) return;
 
   if (state.repos.length === 0) {
     nameEl.textContent = '';
@@ -455,26 +460,12 @@ function renderRepoTabs() {
 
   const active = state.repos.find((r) => r.id === state.activeRepoId);
   nameEl.textContent = active ? ` — ${active.name}` : '';
-
-  // Shown even for a single repo. Hiding it until a second one is connected
-  // makes the board look un-scoped, and the day you add that second repo is
-  // the worst day to discover the control exists.
-  for (const repo of state.repos) {
-    const count = [...state.tasks.values()].filter((t) => t.repoId === repo.id).length;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `repo-tab${repo.id === state.activeRepoId ? ' active' : ''}`;
-    btn.innerHTML = `${escapeHtml(repo.name)}<span class="repo-tab-count">${count}</span>`;
-    btn.onclick = () => setActiveRepo(repo.id);
-    tabs.appendChild(btn);
-  }
 }
 
 function renderBoard() {
-  // Tabs carry a per-repo project count, so they have to be rebuilt
-  // whenever the tasks change — repos load before tasks do, which left the
-  // count reading 0 for ever. Safe to call: it never calls back into here.
-  renderRepoTabs();
+  // Repos load before tasks do, so the heading has to be refreshed here
+  // too. Safe to call: it never calls back into this function.
+  renderBoardRepoName();
 
   const container = $('#project-board');
   container.innerHTML = '';
