@@ -316,6 +316,46 @@ function slugify(text) {
     .slice(0, 40) || 'task';
 }
 
+// A project must start from a clean tree, or it commits work that is not
+// its own.
+//
+// This is not hypothetical: a run killed by the phase timeout leaves the
+// files it had written sitting untracked. Untracked files survive a
+// checkout, so they follow the NEXT project onto its branch, and
+// commitIfChanges (`git add -A`) sweeps them into that project's commit.
+// With automatic merge on Done, they go straight to the default branch.
+// That is how 975 lines of an abandoned run reached main as PR #1.
+//
+// Stashed rather than deleted. `git clean -fd` would be simpler and would
+// also destroy, irrecoverably, any uncommitted work of the user's own that
+// happened to be in the repo. A stash can be recovered with `git stash
+// list` / `git stash pop`; the log says so, with the stash's name.
+function setAsideLeftovers(repoPath, task) {
+  let status = '';
+  try {
+    status = git(repoPath, 'status --porcelain').trim();
+  } catch (e) {
+    return false;
+  }
+  if (!status) return false;
+
+  const label = `sf-leftovers-${Date.now()}`;
+  const fileCount = status.split('\n').length;
+  try {
+    git(repoPath, `stash push --include-untracked -m "${label}"`);
+  } catch (e) {
+    // Better to say so loudly than to build on a dirty tree in silence.
+    appendLog(task, 'businessAnalysis',
+      `[factory] WARNING: the repo had ${fileCount} uncommitted file(s) and they could not be stashed (${String((e && e.message) || e)}). This project may commit work that is not its own.\n`);
+    return false;
+  }
+
+  appendLog(task, 'businessAnalysis',
+    `[factory] Found ${fileCount} uncommitted file(s) left in the repo and stashed them as "${label}" before starting, so this project commits only its own work.\n` +
+    `[factory] Recover them with: git stash list | grep ${label}\n`);
+  return true;
+}
+
 function createTaskBranch(repoPath, slug) {
   let branch = `sf/${slug}`;
   try {
@@ -1250,6 +1290,10 @@ async function runTask(task) {
     // mid-run can leave the working tree on its own now-abandoned branch,
     // and the next task must not silently build on top of that.
     task.baseBranch = repo.defaultBranch || git(repo.path, 'rev-parse --abbrev-ref HEAD').trim();
+    // Before the checkout, not after: a checkout carries untracked files
+    // across with it, so clearing them afterwards would be too late to stop
+    // them reaching this project's branch.
+    setAsideLeftovers(repo.path, task);
     try {
       git(repo.path, `checkout ${task.baseBranch}`);
     } catch (e) {
