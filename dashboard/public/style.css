@@ -381,3 +381,36 @@ main { width: 100%; padding: 20px 16px; }
   color: var(--coditas-grey-1);
   margin-top: 4px;
 }
+
+/* ---------- delete project ---------- */
+
+.delete-row {
+  margin-top: 32px;
+  padding-top: 20px;
+  border-top: 1px solid var(--coditas-grey-2);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.btn-danger {
+  background: transparent;
+  color: var(--coditas-red);
+  font: 600 0.9rem/1 var(--coditas-font-body);
+  padding: 11px 20px;
+  border-radius: 8px;
+  border: 1px solid var(--coditas-red);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.btn-danger:hover { background: var(--coditas-red); color: white; }
+.btn-danger:disabled { opacity: 0.5; cursor: default; }
+
+.delete-hint {
+  font: 400 0.8rem/1.5 var(--coditas-font-body);
+  color: var(--coditas-grey-1);
+  flex: 1 1 280px;
+  min-width: 0;
+}

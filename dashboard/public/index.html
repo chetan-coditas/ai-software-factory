@@ -100,6 +100,12 @@
       <pre id="detail-log"></pre>
 
       <div id="detail-pr" class="pr-actions"></div>
+
+      <div id="delete-project-row" class="delete-row hidden">
+        <button id="delete-project" class="btn-danger">Delete this project</button>
+        <span class="delete-hint">Removes it from the dashboard and deletes its branch, unless the branch holds unmerged commits.</span>
+        <div id="delete-project-error" class="error"></div>
+      </div>
     </section>
 
     <section id="view-settings" class="view hidden">

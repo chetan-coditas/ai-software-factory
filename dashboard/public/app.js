@@ -342,6 +342,38 @@ function renderDetail(task) {
   $('#detail-log').scrollTop = $('#detail-log').scrollHeight;
 
   renderPrActions(task);
+  renderDeleteRow(task);
+}
+
+function renderDeleteRow(task) {
+  const row = $('#delete-project-row');
+  // Only once it has stopped — the server refuses to delete a running
+  // project, because its own pipeline would write it straight back.
+  const finished = ['done', 'blocked', 'error'].includes(task.stage);
+  row.classList.toggle('hidden', !finished);
+  if (!finished) return;
+
+  const btn = $('#delete-project');
+  const err = $('#delete-project-error');
+  err.textContent = '';
+  btn.onclick = async () => {
+    if (!confirm(`Delete "${task.slug}"?\n\nIt is removed from the dashboard, and its branch ${task.branch || '(none)'} is deleted if it holds no unmerged commits. This cannot be undone.`)) return;
+    btn.disabled = true;
+    btn.textContent = 'Deleting...';
+    try {
+      const result = await api(`/api/tasks/${task.id}`, { method: 'DELETE' });
+      state.tasks.delete(task.id);
+      showView('dashboard');
+      renderBoard();
+      if (result.branch && !result.branchDeleted) {
+        alert(`Project deleted. Branch ${result.branch} was kept: ${result.branchKeptReason || 'it holds unmerged commits'}.`);
+      }
+    } catch (e) {
+      err.textContent = e.message;
+      btn.disabled = false;
+      btn.textContent = 'Delete this project';
+    }
+  };
 }
 
 function renderClarificationBox(task) {
@@ -752,6 +784,10 @@ function connectEvents() {
       if (state.currentView === 'detail' && state.currentTaskId === data.id) {
         api(`/api/tasks/${data.id}`).then(renderDetail);
       }
+    } else if (event === 'task-deleted') {
+      state.tasks.delete(data.id);
+      if (state.currentView === 'detail' && state.currentTaskId === data.id) showView('dashboard');
+      renderBoard();
     } else if (event === 'log') {
       if (state.currentView === 'detail' && state.currentTaskId === data.taskId) {
         const logEl = $('#detail-log');

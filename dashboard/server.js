@@ -1410,6 +1410,61 @@ app.post('/api/tasks', (req, res) => {
 // queue serialises work per repo, so the amended re-run starts the moment
 // the current pass finishes, which also avoids two passes writing to one
 // checkout at the same time.
+// Remove a project from the dashboard. Needed between practice runs:
+// without it the only way to clear the board was to stop the server and
+// edit data/tasks.json by hand, because the running process holds tasks in
+// memory and rewrites that file on every change.
+//
+// The task's branch is deleted too, but only with `git branch -d`, never
+// -D: git itself refuses to remove a branch holding commits that are not
+// merged, so a project whose work was never merged keeps its branch and
+// says so. Deleting the dashboard's record must never be able to destroy
+// code the factory wrote.
+app.delete('/api/tasks/:id', (req, res) => {
+  const index = tasks.findIndex((t) => t.id === req.params.id);
+  if (index === -1) return res.status(404).json({ error: 'task not found' });
+  const task = tasks[index];
+
+  // A running task would be written back to disk by its own pipeline the
+  // moment it next saved, so deleting it here would silently reappear.
+  if (!['done', 'blocked', 'error'].includes(task.stage)) {
+    return res.status(409).json({
+      error: `This project is still running (${task.stage}). Wait for it to finish, or restart the server to stop it.`,
+    });
+  }
+
+  let branchDeleted = false;
+  let branchKeptReason = null;
+  const repo = repos.find((r) => r.id === task.repoId);
+
+  if (task.branch && repo && isGitRepo(repo.path)) {
+    try {
+      const current = git(repo.path, 'rev-parse --abbrev-ref HEAD').trim();
+      if (current === task.branch) {
+        git(repo.path, `checkout ${task.baseBranch || repo.defaultBranch}`);
+      }
+      git(repo.path, `branch -d ${task.branch}`);
+      branchDeleted = true;
+    } catch (e) {
+      // The usual cause is unmerged commits, which is exactly the case we
+      // want to protect. Keep the branch and report why — git's real
+      // explanation is on stderr; e.message only repeats the command.
+      const stderr = String((e && e.stderr) || '').trim();
+      const firstUseful = stderr
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l && !/^hint:/i.test(l));
+      branchKeptReason = firstUseful || String((e && e.message) || e).split('\n')[0];
+    }
+  }
+
+  tasks.splice(index, 1);
+  saveTasks();
+  broadcast('task-deleted', { id: task.id });
+
+  res.json({ ok: true, id: task.id, branch: task.branch || null, branchDeleted, branchKeptReason });
+});
+
 app.post('/api/tasks/:id/change-request', (req, res) => {
   const task = tasks.find((t) => t.id === req.params.id);
   if (!task) return res.status(404).json({ error: 'task not found' });
