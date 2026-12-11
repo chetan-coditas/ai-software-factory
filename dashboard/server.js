@@ -44,7 +44,9 @@ const MAX_TEST_RETRIES = 2;
 const MAX_REVIEW_RETRIES = 1;
 const MAX_CLARIFICATION_ROUNDS = 3;
 const MAX_PLAN_REVISIONS = 3;
-const OPENCODE_TIMEOUT_MS = 5 * 60 * 1000;
+// Per agent call. Development builds a whole feature in one call, so 5 min was too short.
+// Override with OPENCODE_TIMEOUT_MINUTES.
+const OPENCODE_TIMEOUT_MS = (Number(process.env.OPENCODE_TIMEOUT_MINUTES) || 30) * 60 * 1000;
 const TEST_TIMEOUT_MS = 2 * 60 * 1000;
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 const GH_TIMEOUT_MS = 60 * 1000;
@@ -78,7 +80,13 @@ function loadEnvFile(file) {
 loadEnvFile(ENV_FILE);
 
 // Declared after loadEnvFile so OPENCODE_BIN_DIR can be set in .env.
-const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || '/Users/coditas/.opencode/bin';
+// On Windows the default is the exe shipped inside the global `opencode-ai` npm
+// package. Override with OPENCODE_BIN_DIR (or OPENCODE_BIN for the full exe path).
+const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || (process.platform === 'win32'
+  ? path.join(process.env.APPDATA || '', 'npm', 'node_modules', 'opencode-ai', 'bin')
+  : '/Users/coditas/.opencode/bin');
+const OPENCODE_BIN = process.env.OPENCODE_BIN
+  || path.join(OPENCODE_BIN_DIR, process.platform === 'win32' ? 'opencode.exe' : 'opencode');
 
 // AUTONOMOUS mode removes every human gate: the Business Analyst commits to
 // documented assumptions instead of asking, and the Architect's plan is
@@ -705,7 +713,7 @@ function runShellCommand(cwd, command, timeoutMs) {
 function buildEnv() {
   return {
     ...process.env,
-    PATH: `${OPENCODE_BIN_DIR}:${process.env.PATH || ''}`,
+    PATH: `${OPENCODE_BIN_DIR}${path.delimiter}${process.env.PATH || ''}`,
   };
 }
 
@@ -739,14 +747,15 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
     const configuredModel = agentModels[phaseKey] || DEFAULT_AGENT_MODEL;
     task.phaseModelUsed = task.phaseModelUsed || {};
     const model = task.phaseModelUsed[phaseKey] || configuredModel;
-    const child = spawn(path.join(OPENCODE_BIN_DIR, 'opencode'), ['run', '-m', model, '--auto', '--dir', repoPath, prompt], {
+    const child = spawn(OPENCODE_BIN, ['run', '-m', model, '--auto', '--dir', repoPath, prompt], {
       cwd: repoPath,
       env: buildEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
     let err = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), OPENCODE_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, OPENCODE_TIMEOUT_MS);
     runningAgents.set(task.id, child);
 
     child.stdout.on('data', (d) => {
@@ -786,6 +795,10 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
         if (phase) phase.model = FALLBACK_MODEL;
         saveTasks();
         resolve(runOpenCode(repoPath, prompt, task, phaseKey));
+        return;
+      }
+      if (timedOut) {
+        reject(new Error(`opencode timed out after ${OPENCODE_TIMEOUT_MS / 60000} minutes (set OPENCODE_TIMEOUT_MINUTES to raise it)`));
         return;
       }
       if (code !== 0) {
