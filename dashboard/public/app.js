@@ -296,6 +296,31 @@ async function loadTasks() {
   renderBoard();
 }
 
+$('#task-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  $('#task-error').textContent = '';
+  $('#task-file-name').textContent = '';
+  if (!file) return;
+  if (!/\.(md|markdown)$/i.test(file.name)) {
+    $('#task-error').textContent = 'Please choose a .md file.';
+    e.target.value = '';
+    return;
+  }
+  if (file.size > 90 * 1024) {
+    $('#task-error').textContent = 'File is too large (max ~90 KB).';
+    e.target.value = '';
+    return;
+  }
+  const text = (await file.text()).trim();
+  if (!text) {
+    $('#task-error').textContent = 'The file is empty.';
+    e.target.value = '';
+    return;
+  }
+  $('#task-problem').value = text;
+  $('#task-file-name').textContent = `Loaded ${file.name} — review or edit above before starting.`;
+});
+
 $('#task-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   $('#task-error').textContent = '';
@@ -312,6 +337,8 @@ $('#task-form').addEventListener('submit', async (e) => {
     renderBoard();
     $('#task-problem').value = '';
     $('#task-hands-off').checked = false;
+    $('#task-file').value = '';
+    $('#task-file-name').textContent = '';
   } catch (err) {
     $('#task-error').textContent = err.message;
   }
