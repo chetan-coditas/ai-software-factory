@@ -249,6 +249,7 @@ function cardHtml(task) {
   div.innerHTML = `
     <div class="project-card-header">
       <span class="project-slug">${escapeHtml(task.slug)}</span>
+      ${task.handsOff ? '<span class="status-badge status-hands-off">Hands-Off</span>' : ''}
       ${needsInput ? `<span class="status-badge status-awaiting">${task.stage === 'awaiting_clarification' ? 'Needs Answer' : 'Needs Approval'}</span>` : ''}
       ${task.stage === 'error' || task.stage === 'blocked' ? `<span class="status-badge status-blocked">${escapeHtml(statusLabel(task.stage))}</span>` : ''}
     </div>
@@ -300,15 +301,17 @@ $('#task-form').addEventListener('submit', async (e) => {
   $('#task-error').textContent = '';
   const repoId = $('#task-repo').value;
   const problemStatement = $('#task-problem').value.trim();
+  const handsOff = $('#task-hands-off').checked;
   if (!repoId) {
     $('#task-error').textContent = 'Connect a repo first.';
     return;
   }
   try {
-    const task = await api('/api/tasks', { method: 'POST', body: JSON.stringify({ repoId, problemStatement }) });
+    const task = await api('/api/tasks', { method: 'POST', body: JSON.stringify({ repoId, problemStatement, handsOff }) });
     state.tasks.set(task.id, task);
     renderBoard();
     $('#task-problem').value = '';
+    $('#task-hands-off').checked = false;
   } catch (err) {
     $('#task-error').textContent = err.message;
   }
@@ -327,7 +330,7 @@ async function openDetail(taskId) {
 function renderDetail(task) {
   $('#detail-title').textContent = task.slug;
   $('#detail-meta').textContent =
-    `Repo: ${repoName(task.repoId)}\nStatus: ${statusLabel(task.stage)}\nBranch: ${task.branch || '-'}${task.modelSwaps ? `\nModel swaps: ${task.modelSwaps}` : ''}\n\nProblem statement:\n${task.problemStatement}`;
+    `Repo: ${repoName(task.repoId)}\nStatus: ${statusLabel(task.stage)}\nMode: ${task.handsOff ? 'Hands-Off (fully autonomous)' : 'Interactive'}\nBranch: ${task.branch || '-'}${task.modelSwaps ? `\nModel swaps: ${task.modelSwaps}` : ''}\n\nProblem statement:\n${task.problemStatement}`;
 
   renderClarificationBox(task);
   renderApprovalBox(task);
@@ -626,7 +629,10 @@ function renderReport(report, taskId) {
     container.appendChild(div);
   }
 
-  section('1. Project Overview', `Repository: ${report.projectOverview.repo || 'N/A'}\nStatus: ${report.projectOverview.status}`);
+  section(
+    '1. Project Overview',
+    `Repository: ${report.projectOverview.repo || 'N/A'}\nStatus: ${report.projectOverview.status}\nRun mode: ${report.projectOverview.handsOff ? 'Hands-Off (fully autonomous)' : 'Interactive (human clarifications/approval)'}`
+  );
   section('2. Original Requirements', report.projectOverview.problemStatement);
 
   const clarText = report.clarifications.length

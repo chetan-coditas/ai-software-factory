@@ -86,6 +86,12 @@ main { width: 100%; padding: 20px 16px; }
 .inline-form input#repo-path { flex: 2; min-width: 180px; }
 .inline-form input#repo-name { flex: 1; min-width: 120px; }
 
+.checkbox-label {
+  display: flex; align-items: center; gap: 8px; font-size: 0.85rem;
+  color: var(--coditas-grey-1); cursor: pointer;
+}
+.checkbox-label input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--coditas-violet); cursor: pointer; }
+
 .btn-primary, .btn-secondary, .btn-cta {
   font: 600 0.9rem/1 var(--coditas-font-body);
   padding: 10px 20px;
@@ -182,6 +188,7 @@ main { width: 100%; padding: 20px 16px; }
 .status-badge.status-blocked, .status-badge.status-error { background: #fef2f2; color: var(--coditas-red); }
 .status-badge.status-awaiting { background: #fffbeb; color: #b45309; }
 .status-badge.status-active { background: #f0f9ff; color: var(--coditas-turquoise); }
+.status-badge.status-hands-off { background: #f3e8ff; color: var(--coditas-violet); }
 
 /* ---------- detail view ---------- */
 

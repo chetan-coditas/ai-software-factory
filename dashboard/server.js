@@ -715,7 +715,11 @@ async function runBusinessAnalystPhase(repo, task) {
   setStage(task, 'businessAnalysis');
 
   while (true) {
-    const mustFinishNow = task.clarifications.length >= MAX_CLARIFICATION_ROUNDS;
+    // Hands-Off mode: never ask, every time — the Business Analyst proceeds
+    // on its own best judgement instead of pausing for a human. This is
+    // what "runs hands-off" in the competition brief actually requires;
+    // interactive mode (the default) is unaffected.
+    const mustFinishNow = task.handsOff || task.clarifications.length >= MAX_CLARIFICATION_ROUNDS;
     const result = await runOpenCode(repo.path, buildBusinessAnalystPrompt(task.problemStatement, task.clarifications, mustFinishNow), task, 'businessAnalyst');
     const text = result.text || '';
     const questionMatch = /QUESTION:\s*(.+)/i.exec(text);
@@ -789,6 +793,18 @@ async function runArchitectPhase(repo, task) {
     setPhaseOutput(task, 'architect', task.planResult.raw);
     saveTasks();
     recordDecision(task, 'architecture', `Plan drafted (round ${task.planApproval.round + 1})`, task.planResult.approach || '(no APPROACH line parsed)');
+
+    // Hands-Off mode: the plan auto-approves instead of pausing — this is
+    // the other half of "runs hands-off" from the competition brief. No
+    // revision loop happens either, since there's no human to request
+    // changes.
+    if (task.handsOff) {
+      task.planApproval.status = 'approved';
+      recordDecision(task, 'architecture', 'Plan auto-approved (Hands-Off mode)', 'No human reviewer — proceeding automatically.');
+      setPhase(task, 'architect', 'complete');
+      setStage(task, 'architecture');
+      return;
+    }
 
     setStage(task, 'awaiting_approval');
     const decision = await waitForResume(task.id);
@@ -1063,6 +1079,7 @@ function buildReportData(task, repo) {
       createdAt: task.createdAt,
       completedAt: task.updatedAt,
       status: task.stage,
+      handsOff: !!task.handsOff,
     },
     requirementsDoc: task.requirementsDoc || null,
     clarifications: task.clarifications || [],
@@ -1195,7 +1212,7 @@ app.get('/api/tasks/:id', (req, res) => {
 });
 
 app.post('/api/tasks', (req, res) => {
-  const { repoId, problemStatement } = req.body || {};
+  const { repoId, problemStatement, handsOff } = req.body || {};
   if (!repoId || !problemStatement) return res.status(400).json({ error: 'repoId and problemStatement are required' });
   const repo = repos.find((r) => r.id === repoId);
   if (!repo) return res.status(404).json({ error: 'repo not found' });
@@ -1207,6 +1224,7 @@ app.post('/api/tasks', (req, res) => {
     repoId,
     slug,
     problemStatement,
+    handsOff: !!handsOff,
     stage: 'queued',
     log: [],
     createdAt: Date.now(),
@@ -1368,6 +1386,7 @@ app.get('/api/tasks/:id/report.pdf', (req, res) => {
   h2('1. Project Overview');
   body(`Repository: ${report.projectOverview.repo || 'N/A'}`);
   body(`Status: ${report.projectOverview.status}`);
+  body(`Run mode: ${report.projectOverview.handsOff ? 'Hands-Off (fully autonomous)' : 'Interactive (human clarifications/approval)'}`);
 
   h2('2. Original Requirements');
   body(report.projectOverview.problemStatement);
