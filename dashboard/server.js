@@ -15,13 +15,18 @@ const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
 const AGENTS_FILE = path.join(DATA_DIR, 'agent-models.json');
 const ENV_FILE = path.join(WORKSPACE_ROOT, '.env');
 
-// particle-ai/particle-1:free was pulled from OpenRouter's free tier entirely
-// (not a rate limit — a permanent "paid version is available now" message)
-// on 2026-12-10, confirmed live against /api/v1/models. Swapped default to
-// the model that had already proven reliable across many real runs this
-// session, and picked a fallback explicitly built for coding agents.
-const DEFAULT_AGENT_MODEL = 'openrouter/meta/muse-ember-1.1:free';
-const FALLBACK_MODEL = 'openrouter/recursive/flint-v1.1:free';
+// OpenRouter's free catalog churns constantly; these ids go stale fast.
+// On 2026-12-11 neither of the previous values existed any more:
+// meta/muse-ember-1.1:free had become the (paid) meta/muse-ember, and
+// recursive/flint-v1.1:free had been replaced by flint-v1.0:free, which
+// does not advertise tool-calling and so cannot drive an agent.
+// Both ids below were checked against the live /api/v1/models endpoint on
+// 2026-12-11: free, and listing "tools" in supported_parameters. The
+// fallback is deliberately a different vendor from the primary.
+// Re-check https://openrouter.ai/models?max_price=0 if calls start failing;
+// per-agent overrides can also be set from the dashboard's Settings page.
+const DEFAULT_AGENT_MODEL = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
+const FALLBACK_MODEL = 'openrouter/google/gemma-4-31b-it:free';
 const RATE_LIMIT_PATTERNS = [
   /rate-?limited/i,
   /rate limit exceeded/i,
