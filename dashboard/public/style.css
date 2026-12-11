@@ -491,3 +491,112 @@ main { width: 100%; padding: 20px 16px; }
   cursor: pointer;
   flex-shrink: 0;
 }
+
+/* ---------- finish early ---------- */
+
+.finish-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 16px 0 4px;
+  border-top: 1px solid var(--coditas-grey-2);
+  margin-top: 20px;
+}
+
+.finish-row.hidden { display: none; }
+
+.btn-warning {
+  background: transparent;
+  color: #b45309;
+  font: 600 1rem/1 var(--coditas-font-body);
+  padding: 12px 24px;
+  border-radius: 8px;
+  border: 2px solid #f59e0b;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.btn-warning:hover { background: #fffbeb; }
+.btn-warning:disabled { opacity: 0.6; cursor: default; }
+
+.finish-hint {
+  font: 400 0.82rem/1.5 var(--coditas-font-body);
+  color: var(--coditas-grey-1);
+  flex: 1;
+  min-width: 220px;
+}
+
+/* A phase that never ran because the project was finished early. Muted, so
+   it reads as "not done" rather than "failed". */
+.phase-item.phase-skipped { opacity: 0.55; }
+
+.phase-dot.phase-skipped {
+  background: var(--coditas-grey-2);
+  border: 2px dashed var(--coditas-grey-1);
+}
+
+/* ---------- one repo at a time ---------- */
+
+.board-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-top: 28px;
+}
+
+.section-title-repo {
+  color: var(--coditas-violet);
+  font-weight: 700;
+}
+
+.repo-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.repo-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: white;
+  border: 1px solid var(--coditas-grey-2);
+  color: var(--coditas-grey-1);
+  font: 500 0.85rem/1 var(--coditas-font-body);
+  padding: 8px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.repo-tab:hover { border-color: var(--coditas-violet); color: var(--coditas-violet); }
+
+.repo-tab.active {
+  background: var(--coditas-violet);
+  border-color: var(--coditas-violet);
+  color: white;
+}
+
+.repo-tab-count {
+  font-size: 0.72rem;
+  background: rgba(0, 0, 0, 0.12);
+  border-radius: 999px;
+  padding: 2px 7px;
+}
+
+.repo-tab.active .repo-tab-count { background: rgba(255, 255, 255, 0.25); }
+
+.repo-list li.repo-active { border-left: 3px solid var(--coditas-violet); }
+
+.card-finish {
+  margin-left: auto;
+  background: transparent;
+  border: none;
+  color: var(--coditas-grey-1);
+  font: 400 0.95rem/1 var(--coditas-font-body);
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.card-finish:hover { background: #fffbeb; color: #b45309; }

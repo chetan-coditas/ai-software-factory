@@ -617,6 +617,21 @@ function truncate(text, max) {
 // (task.phaseModelUsed[phaseKey]) — if the Testing agent's model gets
 // rate-limited, only Testing's calls swap to fallback; a different phase
 // with a different configured model is unaffected.
+// The opencode child currently running for a task, so "finish now" can end
+// it at once. Without this a stop would sit waiting for the agent's own
+// timeout — up to OPENCODE_TIMEOUT_MS — which is useless to someone
+// standing at a deadline.
+const runningAgents = new Map();
+
+// Thrown when a human asked the run to stop. Carried as a flag on the error
+// rather than a return value so a stop unwinds from wherever it happens —
+// mid-agent, mid-phase, or at a gate — to the one place that handles it.
+function finishNowError(stage) {
+  const e = new Error(`Finish requested during ${stage}`);
+  e.finishNow = true;
+  return e;
+}
+
 function runOpenCode(repoPath, prompt, task, phaseKey) {
   return new Promise((resolve, reject) => {
     const configuredModel = agentModels[phaseKey] || DEFAULT_AGENT_MODEL;
@@ -630,6 +645,7 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
     let out = '';
     let err = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), OPENCODE_TIMEOUT_MS);
+    runningAgents.set(task.id, child);
 
     child.stdout.on('data', (d) => {
       const text = d.toString();
@@ -643,10 +659,21 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
     });
     child.on('error', (e) => {
       clearTimeout(timer);
+      runningAgents.delete(task.id);
       reject(e);
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      runningAgents.delete(task.id);
+
+      // A non-zero exit here is us having killed it, not the agent failing.
+      // Reporting that as an error would turn a deliberate stop into a
+      // red Error card, which is the opposite of what was asked for.
+      if (task.finishRequested) {
+        reject(finishNowError(task.stage));
+        return;
+      }
+
       const combined = out + err;
       const rateLimited = RATE_LIMIT_PATTERNS.some((p) => p.test(combined));
       if (code !== 0 && rateLimited && model === configuredModel) {
@@ -1122,6 +1149,55 @@ function enqueueTask(task) {
   repoQueues.set(task.repoId, next);
 }
 
+// Stops a run where it stands and lands it on Done with whatever exists.
+// Deliberately NOT an error state: the work up to this point is real, and
+// at a fixed deadline a partial deliverable that is pushed and merged beats
+// a complete one that is still running.
+async function finishEarly(repo, task) {
+  const stoppedAt = task.stage;
+  task.finishRequested = false;
+  task.finishedEarly = { ts: Date.now(), stage: stoppedAt };
+
+  appendLog(task, stoppedAt, `\n[factory] Finish requested — stopping during ${AGENT_LABELS[stoppedAt] || stoppedAt} and landing what exists.\n`);
+
+  // Whatever the agent wrote before it was stopped is kept. A half-written
+  // file is still worth more than nothing when the alternative is losing
+  // the phase entirely.
+  try {
+    const committed = commitIfChanges(repo.path, `[factory] Partial work from ${stoppedAt} (finished early on request)`);
+    appendLog(task, stoppedAt, committed
+      ? '[factory] Uncommitted work from the stopped phase was committed.\n'
+      : '[factory] Nothing uncommitted to save.\n');
+  } catch (e) {
+    appendLog(task, stoppedAt, `[factory] Could not commit partial work: ${String((e && e.message) || e)}\n`);
+  }
+
+  // Phases that never ran are marked so, rather than left looking pending
+  // on a project that says Done.
+  let reached = false;
+  for (const phase of task.phases || []) {
+    if (phase.status === 'active') { phase.status = 'skipped'; reached = true; continue; }
+    if (reached && phase.status === 'pending') phase.status = 'skipped';
+    if (phase.status === 'complete') continue;
+    if (!reached && phase.status === 'pending') phase.status = 'skipped';
+  }
+
+  recordDecision(task, 'done', 'Finished early on request',
+    `Stopped during ${AGENT_LABELS[stoppedAt] || stoppedAt}; later phases did not run.`);
+  setStage(task, 'done');
+
+  // Still pushes and merges — the whole point of stopping early is to have
+  // something landed, so skipping this would defeat it.
+  if (task.branch) {
+    try {
+      await pushAndCreatePR(repo, task);
+      await mergeExistingPR(repo, task);
+    } catch (e) {
+      appendLog(task, 'done', `[factory] Automatic push/PR/merge did not complete: ${String((e && e.message) || e)}\n`);
+    }
+  }
+}
+
 async function runTask(task) {
   const repo = repos.find((r) => r.id === task.repoId);
   if (!repo) {
@@ -1181,18 +1257,31 @@ async function runTask(task) {
     saveTasks();
   }
 
+  // Checked between phases as well as inside the agent runner, so a stop
+  // asked for while nothing is spawned (queued, or paused at a gate) is
+  // still honoured instead of starting the next agent.
+  const haltIfAsked = () => {
+    if (task.finishRequested) throw finishNowError(task.stage);
+  };
+
   try {
+    haltIfAsked();
     if (startIndex <= 0) await runBusinessAnalystPhase(repo, task);
+    haltIfAsked();
     if (startIndex <= 1) await runArchitectPhase(repo, task);
+    haltIfAsked();
     if (startIndex <= 2) await runDevelopmentPhase(repo, task);
+    haltIfAsked();
 
     let testsOk = true;
     if (startIndex <= 3) testsOk = await runTestingPhase(repo, task);
     if (!testsOk) return;
+    haltIfAsked();
 
     let reviewOutcome;
     if (startIndex <= 4) reviewOutcome = await runCodeReviewPhase(repo, task);
     if (reviewOutcome === 'blocked') return;
+    haltIfAsked();
 
     if (startIndex <= 5) await runDocumentationPhase(repo, task);
 
@@ -1214,6 +1303,13 @@ async function runTask(task) {
     } catch (e) {
       appendLog(task, 'done', `[factory] Automatic push/PR/merge did not complete: ${String((e && e.message) || e)}\n`);
     }
+  } catch (e) {
+    // One landing place for a stop, wherever in the pipeline it came from.
+    if (e && e.finishNow) {
+      await finishEarly(repo, task);
+      return;
+    }
+    throw e;
   } finally {
     // Always leave the repo back on its real default branch when a task
     // finishes — done, blocked, or crashed.
@@ -1475,6 +1571,47 @@ app.delete('/api/tasks/:id', (req, res) => {
   broadcast('task-deleted', { id: task.id });
 
   res.json({ ok: true, id: task.id, branch: task.branch || null, branchDeleted, branchKeptReason });
+});
+
+// Stop a run where it stands and land it on Done. Meant for a fixed
+// deadline: whatever the agents have produced is committed, pushed, opened
+// as a PR and merged, and the phases that never ran are marked skipped.
+app.post('/api/tasks/:id/finish', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'Task not found' });
+
+  const TERMINAL = ['done', 'blocked', 'error'];
+  if (TERMINAL.includes(task.stage)) {
+    return res.status(409).json({ error: `This project has already stopped (${task.stage}).` });
+  }
+
+  task.finishRequested = true;
+  saveTasks();
+  appendLog(task, task.stage, '\n[factory] Finish now requested by a human — stopping the current agent.\n');
+
+  // Kill the agent so the stop is immediate rather than waiting out its
+  // timeout. SIGTERM first; SIGKILL shortly after for anything that ignores
+  // it, since a deadline does not wait either.
+  const child = runningAgents.get(task.id);
+  if (child) {
+    try {
+      child.kill('SIGTERM');
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } }, 2000);
+    } catch (e) {
+      appendLog(task, task.stage, `[factory] Could not signal the running agent: ${String((e && e.message) || e)}\n`);
+    }
+  }
+
+  // A task paused at a human gate has no child to kill — release the gate
+  // so the pipeline unwinds to the stop handler instead of sitting there.
+  const resolver = pendingResolvers.get(task.id);
+  if (resolver) {
+    pendingResolvers.delete(task.id);
+    resolver(null);
+  }
+
+  broadcastTask(task);
+  res.json({ ok: true, stoppingAt: task.stage, hadRunningAgent: !!child });
 });
 
 app.post('/api/tasks/:id/change-request', (req, res) => {

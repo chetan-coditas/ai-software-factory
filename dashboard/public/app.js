@@ -5,6 +5,9 @@ const state = {
   agentConfig: [],
   currentView: 'dashboard',
   currentTaskId: null,
+  // The board shows one repo at a time. Null means none chosen yet, which
+  // only happens before any repo is connected.
+  activeRepoId: null,
 };
 
 const PHASE_ORDER = ['businessAnalyst', 'architect', 'development', 'testing', 'codeReview', 'documentation'];
@@ -71,6 +74,7 @@ $('#back-from-report').onclick = () => showView('detail');
 // ---------- repos ----------
 
 function renderRepos() {
+  renderRepoTabs();
   const list = $('#repo-list');
   list.innerHTML = '';
   const select = $('#task-repo');
@@ -89,6 +93,7 @@ function renderRepos() {
 
   for (const repo of state.repos) {
     const li = document.createElement('li');
+    li.className = repo.id === state.activeRepoId ? 'repo-active' : '';
     li.innerHTML = `<span><strong>${escapeHtml(repo.name)}</strong><span class="repo-path">${escapeHtml(repo.path)}</span></span>`;
     const btn = document.createElement('button');
     btn.textContent = 'Disconnect';
@@ -104,6 +109,16 @@ function renderRepos() {
     opt.textContent = repo.name;
     select.appendChild(opt);
   }
+
+  if (state.activeRepoId && state.repos.some((r) => r.id === state.activeRepoId)) {
+    select.value = state.activeRepoId;
+  }
+
+  // Changing it in the form switches the board too, so the two never
+  // disagree about which repo is being worked on.
+  select.onchange = () => {
+    if (select.value) setActiveRepo(select.value);
+  };
 }
 
 async function loadRepos() {
@@ -264,9 +279,13 @@ function cardHtml(task) {
 
   const div = document.createElement('div');
   div.className = `project-card${needsInput ? ' needs-input' : ''}`;
-  // Only a finished project can be removed; the server refuses a running
-  // one, so offering the control would just produce an error.
-  const removable = ['done', 'blocked', 'error'].includes(task.stage);
+  // Every card carries one control, and which one depends on whether the
+  // project is still going: a stopped one can be cleared away, a running
+  // one can be landed where it stands. Offering remove on a running project
+  // would only produce a 409 from the server.
+  const stopped = ['done', 'blocked', 'error'].includes(task.stage);
+  const removable = stopped;
+  const finishable = !stopped;
 
   div.innerHTML = `
     <div class="project-card-header">
@@ -274,6 +293,7 @@ function cardHtml(task) {
       ${needsInput ? `<span class="status-badge status-awaiting">${task.stage === 'awaiting_clarification' ? 'Needs Answer' : 'Needs Approval'}</span>` : ''}
       ${task.stage === 'error' || task.stage === 'blocked' ? `<span class="status-badge status-blocked">${escapeHtml(statusLabel(task.stage))}</span>` : ''}
       ${removable ? `<button class="card-remove" type="button" aria-label="Remove ${escapeHtml(task.slug)}" title="Remove this project">&times;</button>` : ''}
+      ${finishable ? `<button class="card-finish" type="button" aria-label="Finish ${escapeHtml(task.slug)} now" title="Finish now and mark Done">&#10003;</button>` : ''}
     </div>
     <p class="project-problem">${escapeHtml(excerpt)}</p>
     <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
@@ -293,8 +313,61 @@ function cardHtml(task) {
     };
   }
 
+  if (finishable) {
+    div.querySelector('.card-finish').onclick = (e) => {
+      e.stopPropagation();
+      openFinishDialog(task);
+    };
+  }
+
   return div;
 }
+
+// ---------- finish dialog ----------
+
+let finishTarget = null;
+
+function openFinishDialog(task) {
+  finishTarget = task;
+  $('#finish-slug').textContent = task.slug;
+  $('#finish-error').textContent = '';
+  const btn = $('#finish-confirm');
+  btn.disabled = false;
+  btn.textContent = 'Finish now';
+  $('#finish-overlay').classList.remove('hidden');
+}
+
+function closeFinishDialog() {
+  finishTarget = null;
+  $('#finish-overlay').classList.add('hidden');
+}
+
+$('#finish-cancel').onclick = closeFinishDialog;
+$('#finish-cancel-x').onclick = closeFinishDialog;
+$('#finish-overlay').onclick = (e) => {
+  if (e.target === $('#finish-overlay')) closeFinishDialog();
+};
+
+$('#finish-confirm').onclick = async () => {
+  if (!finishTarget) return;
+  const task = finishTarget;
+  const btn = $('#finish-confirm');
+  const err = $('#finish-error');
+  btn.disabled = true;
+  btn.textContent = 'Stopping agent...';
+  err.textContent = '';
+  try {
+    await apiWithTimeout(`/api/tasks/${task.id}/finish`, { method: 'POST' }, 20000);
+    // The card reaches Done over SSE once the agent dies and the pipeline
+    // unwinds, which takes a moment — closing now would look like nothing
+    // happened, so the dialog says what it is waiting for.
+    closeFinishDialog();
+  } catch (e) {
+    err.textContent = e.message;
+    btn.disabled = false;
+    btn.textContent = 'Finish now';
+  }
+};
 
 // ---------- remove dialog ----------
 
@@ -352,13 +425,69 @@ $('#remove-confirm').onclick = async () => {
   }
 };
 
+// One repo's work at a time. Several repos' projects share nine columns
+// otherwise, and nothing on a card says which repo it belongs to until you
+// read the footer.
+function setActiveRepo(repoId) {
+  state.activeRepoId = repoId;
+  // The New Project form follows the board, so "which repo" is answered
+  // once rather than in two places that can disagree.
+  const select = $('#task-repo');
+  if (select && repoId) select.value = repoId;
+  renderRepoTabs();
+  renderBoard();
+}
+
+function renderRepoTabs() {
+  const tabs = $('#repo-tabs');
+  const nameEl = $('#board-repo-name');
+  if (!tabs) return;
+  tabs.innerHTML = '';
+
+  if (state.repos.length === 0) {
+    nameEl.textContent = '';
+    return;
+  }
+
+  if (!state.repos.some((r) => r.id === state.activeRepoId)) {
+    state.activeRepoId = state.repos[0].id;
+  }
+
+  const active = state.repos.find((r) => r.id === state.activeRepoId);
+  nameEl.textContent = active ? ` — ${active.name}` : '';
+
+  // Shown even for a single repo. Hiding it until a second one is connected
+  // makes the board look un-scoped, and the day you add that second repo is
+  // the worst day to discover the control exists.
+  for (const repo of state.repos) {
+    const count = [...state.tasks.values()].filter((t) => t.repoId === repo.id).length;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `repo-tab${repo.id === state.activeRepoId ? ' active' : ''}`;
+    btn.innerHTML = `${escapeHtml(repo.name)}<span class="repo-tab-count">${count}</span>`;
+    btn.onclick = () => setActiveRepo(repo.id);
+    tabs.appendChild(btn);
+  }
+}
+
 function renderBoard() {
+  // Tabs carry a per-repo project count, so they have to be rebuilt
+  // whenever the tasks change — repos load before tasks do, which left the
+  // count reading 0 for ever. Safe to call: it never calls back into here.
+  renderRepoTabs();
+
   const container = $('#project-board');
   container.innerHTML = '';
-  const sorted = [...state.tasks.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const all = [...state.tasks.values()];
+  const scoped = state.activeRepoId ? all.filter((t) => t.repoId === state.activeRepoId) : all;
+  const sorted = scoped.sort((a, b) => b.updatedAt - a.updatedAt);
 
   if (sorted.length === 0) {
-    container.innerHTML = '<p class="section-subtitle">No projects yet — connect a repo and start one above.</p>';
+    const repo = state.repos.find((r) => r.id === state.activeRepoId);
+    container.innerHTML = state.repos.length === 0
+      ? '<p class="section-subtitle">No repos connected yet — connect one above to start.</p>'
+      : `<p class="section-subtitle">No projects yet for <strong>${escapeHtml(repo ? repo.name : '')}</strong> — start one above.</p>`;
     return;
   }
 
@@ -434,7 +563,37 @@ function renderDetail(task) {
   $('#detail-log').scrollTop = $('#detail-log').scrollHeight;
 
   renderPrActions(task);
+  renderFinishRow(task);
   renderDeleteRow(task);
+}
+
+function renderFinishRow(task) {
+  const row = $('#finish-now-row');
+  // Only while there is still something to stop.
+  const running = !['done', 'blocked', 'error'].includes(task.stage);
+  row.classList.toggle('hidden', !running);
+  if (!running) return;
+
+  const btn = $('#finish-now');
+  const err = $('#finish-now-error');
+  err.textContent = '';
+  btn.disabled = false;
+  btn.textContent = 'Finish now & mark Done';
+  btn.onclick = async () => {
+    if (!confirm(`Finish "${task.slug}" now?\n\nThe current agent is stopped, whatever has been built is committed and merged, and the remaining phases are skipped.`)) return;
+    btn.disabled = true;
+    btn.textContent = 'Finishing...';
+    try {
+      await apiWithTimeout(`/api/tasks/${task.id}/finish`, { method: 'POST' }, 20000);
+      // The card moves to Done over SSE once the pipeline unwinds, which
+      // takes a moment — the agent has to die first.
+      btn.textContent = 'Stopping agent...';
+    } catch (e) {
+      err.textContent = e.message;
+      btn.disabled = false;
+      btn.textContent = 'Finish now & mark Done';
+    }
+  };
 }
 
 function renderDeleteRow(task) {

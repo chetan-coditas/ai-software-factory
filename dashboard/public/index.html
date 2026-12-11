@@ -44,7 +44,10 @@
         </div>
       </div>
 
-      <h2 class="section-title">Projects</h2>
+      <div class="board-head">
+        <h2 class="section-title">Projects<span id="board-repo-name" class="section-title-repo"></span></h2>
+        <div id="repo-tabs" class="repo-tabs"></div>
+      </div>
       <div id="project-board" class="project-board"></div>
     </section>
 
@@ -101,6 +104,12 @@
 
       <div id="detail-pr" class="pr-actions"></div>
 
+      <div id="finish-now-row" class="finish-row hidden">
+        <button id="finish-now" class="btn-warning">Finish now &amp; mark Done</button>
+        <span class="finish-hint">Stops the current agent, commits and merges whatever exists, and skips the remaining phases. For when the deadline arrives mid-run.</span>
+        <div id="finish-now-error" class="error"></div>
+      </div>
+
       <div id="delete-project-row" class="delete-row hidden">
         <button id="delete-project" class="btn-danger">Delete this project</button>
         <label class="delete-branch-opt">
@@ -129,6 +138,27 @@
       <div id="report-content" class="report-content"></div>
     </section>
   </main>
+
+  <div id="finish-overlay" class="overlay hidden">
+    <div class="remove-dialog">
+      <div class="remove-dialog-header">
+        <h3>Finish this project now?</h3>
+        <button class="close-btn" id="finish-cancel-x" type="button" aria-label="Cancel">&times;</button>
+      </div>
+      <div class="remove-dialog-body">
+        <p class="remove-dialog-name" id="finish-slug"></p>
+        <p class="remove-dialog-hint">
+          The running agent is stopped, whatever it has built is committed, pushed and merged,
+          and the phases that have not run are marked skipped. The project moves to Done.
+        </p>
+        <div id="finish-error" class="error"></div>
+      </div>
+      <div class="remove-dialog-actions">
+        <button id="finish-cancel" class="btn-secondary" type="button">Cancel</button>
+        <button id="finish-confirm" class="btn-warning" type="button">Finish now</button>
+      </div>
+    </div>
+  </div>
 
   <div id="remove-overlay" class="overlay hidden">
     <div class="remove-dialog">
