@@ -818,3 +818,56 @@ main { width: 100%; padding: 20px 16px; }
   border-color: var(--coditas-grey-2);
   color: var(--coditas-grey-1);
 }
+
+/* A phase the run died in. Not pending, not complete — it stopped there,
+   and it must not animate. */
+.pipe-stopped {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+}
+.pipe-stopped .pipe-agent { color: var(--coditas-text); }
+.pipe-stopped .pipe-detail { color: var(--coditas-red); font-weight: 600; }
+.pipe-stopped .pipe-time { color: var(--coditas-red); }
+
+/* Sticky run bar — appears once the hero scrolls out of view. */
+.run-sticky {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 60;
+  background: var(--coditas-text);
+  color: white;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 24px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+}
+.run-sticky.hidden { display: none; }
+
+.sticky-stage {
+  font: 600 11px/1 var(--coditas-font-body);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--coditas-turquoise);
+  flex-shrink: 0;
+}
+
+.sticky-title {
+  font: 400 13px/1.4 var(--coditas-font-body);
+  color: #d6d2de;
+  flex-grow: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sticky-elapsed {
+  font: 500 15px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.btn-sm { padding: 7px 14px; font-size: 13px; flex-shrink: 0; }

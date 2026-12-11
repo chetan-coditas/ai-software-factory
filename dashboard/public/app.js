@@ -549,6 +549,7 @@ function renderRunView() {
   const activePhase = currentActivePhase(task);
   $('#run-model').textContent = (activePhase && activePhase.model) || '';
 
+  wireStickyBar(task, running);
   renderPipelineStrip(task);
   renderEvidence(task);
   renderRailAssumptions(task);
@@ -576,6 +577,8 @@ function renderRunView() {
       if (!t || !RUNNING_STAGES.includes(t.stage)) { clearInterval(runTicker); runTicker = null; return; }
       $('#run-elapsed').textContent = hhmmss(Date.now() - t.createdAt);
       $('#run-phase-elapsed').textContent = runClockLabel(t);
+      const sticky = $('#sticky-elapsed');
+      if (sticky) sticky.textContent = hhmmss(Date.now() - t.createdAt);
       // The live node carries its own clock, so a phase that has been
       // going too long is visible on the strip, not just in the hero.
       const node = $('#pipeline-strip .pipe-active .pipe-time');
@@ -596,15 +599,47 @@ function runClockLabel(task) {
   return `elapsed · ${active.agent || active.name} ${mmss(ms)}`;
 }
 
+// The hero carries Finish now, and on a long run it scrolls off the top
+// just as the live output becomes the thing you are watching. This bar
+// takes over then, so the deadline button is never out of reach.
+let stickyObserver = null;
+
+function wireStickyBar(task, running) {
+  const bar = $('#run-sticky');
+  if (!bar) return;
+
+  if (stickyObserver) { stickyObserver.disconnect(); stickyObserver = null; }
+  if (!running) { bar.classList.add('hidden'); return; }
+
+  $('#sticky-stage').textContent = statusLabel(task.stage);
+  $('#sticky-title').textContent = task.problemStatement || task.slug;
+  $('#sticky-elapsed').textContent = hhmmss(Date.now() - task.createdAt);
+  $('#sticky-finish').onclick = () => openFinishDialog(task);
+
+  const hero = document.querySelector('.run-hero');
+  if (!hero || typeof IntersectionObserver !== 'function') return;
+  stickyObserver = new IntersectionObserver(([entry]) => {
+    bar.classList.toggle('hidden', entry.isIntersecting);
+  }, { threshold: 0 });
+  stickyObserver.observe(hero);
+}
+
 function renderPipelineStrip(task) {
   const strip = $('#pipeline-strip');
   strip.innerHTML = '';
   for (const phase of task.phases || []) {
     const div = document.createElement('div');
-    div.className = `pipe-node pipe-${phase.status}`;
-    const detail = phase.status === 'complete' ? 'done'
-      : phase.status === 'active' ? (phase.output || 'working...')
-      : phase.status;
+    // A phase is only drawn as live if the run itself is. Tasks already on
+    // disk kept status 'active' on the phase they died in, so without this
+    // an errored run showed a pulsing bar and "working..." for ever — the
+    // most misleading thing the strip could say.
+    const runLive = RUNNING_STAGES.includes(task.stage);
+    const status = (!runLive && phase.status === 'active') ? 'stopped' : phase.status;
+    div.className = `pipe-node pipe-${status}`;
+    const detail = status === 'complete' ? 'done'
+      : status === 'active' ? (phase.output || 'working...')
+      : status === 'stopped' ? 'stopped here'
+      : status;
     const ms = phaseElapsed(phase, task);
     const time = ms === null ? '' : mmss(ms);
     div.innerHTML = `
@@ -613,7 +648,7 @@ function renderPipelineStrip(task) {
         <span class="pipe-detail">${escapeHtml(String(detail).slice(0, 60))}</span>
         <span class="pipe-time">${escapeHtml(time)}</span>
       </div>
-      ${phase.status === 'active' ? '<div class="pipe-bar"><div class="pipe-bar-fill"></div></div>' : ''}
+      ${status === 'active' ? '<div class="pipe-bar"><div class="pipe-bar-fill"></div></div>' : ''}
     `;
     strip.appendChild(div);
   }

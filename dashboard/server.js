@@ -1210,7 +1210,11 @@ const repoQueues = new Map();
 // stopped.
 function closeOpenPhases(task) {
   for (const phase of task.phases || []) {
-    if (phase.status === 'active' && !phase.completedAt) phase.completedAt = Date.now();
+    if (phase.status === 'active') {
+      if (!phase.completedAt) phase.completedAt = Date.now();
+      // Leaving it 'active' makes a dead run render as a working one.
+      phase.status = 'stopped';
+    }
   }
 }
 
