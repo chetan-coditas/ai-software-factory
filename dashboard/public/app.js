@@ -909,22 +909,7 @@ async function loadSettings() {
   const [models, config] = await Promise.all([api('/api/models'), api('/api/agent-config')]);
   state.models = models;
   state.agentConfig = config.agents;
-
-  // A server started with AUTONOMOUS runs every project hands-off whatever
-  // the box says, so show it ticked and disabled rather than letting the
-  // form imply a choice that is not being offered.
-  const box = $('#task-hands-off');
-  if (box && config.autonomous) {
-    box.checked = true;
-    box.disabled = true;
-    const label = box.closest('label');
-    if (label && !label.querySelector('.hands-off-forced')) {
-      const note = document.createElement('span');
-      note.className = 'hands-off-forced';
-      note.textContent = ' (this server runs every project hands-off)';
-      label.appendChild(note);
-    }
-  }
+  applyHandsOffMode(config.autonomous);
   renderSettings();
 }
 
@@ -1084,8 +1069,34 @@ function connectEvents() {
   };
 }
 
+// A server started with AUTONOMOUS runs every project hands-off whatever
+// the box says, so show it ticked and disabled rather than letting the form
+// imply a choice that is not being offered.
+function applyHandsOffMode(autonomous) {
+  const box = $('#task-hands-off');
+  if (!box || !autonomous) return;
+  box.checked = true;
+  box.disabled = true;
+  const label = box.closest('label');
+  if (label && !label.querySelector('.hands-off-forced')) {
+    const note = document.createElement('span');
+    note.className = 'hands-off-forced';
+    note.textContent = ' — this server runs every project hands-off';
+    label.appendChild(note);
+  }
+}
+
 (async function init() {
   await loadRepos();
   await loadTasks();
+  // Read on the dashboard, not only when Settings is opened: the New
+  // Project form is here, and it was telling people they had a choice the
+  // server had already made for them.
+  try {
+    const config = await api('/api/agent-config');
+    applyHandsOffMode(config.autonomous);
+  } catch (e) {
+    // Non-fatal: the form still works, it just won't show the forced state.
+  }
   connectEvents();
 })();
