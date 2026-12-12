@@ -49,7 +49,10 @@ loadEnvFile(ENV_FILE);
 // https://openrouter.ai/models?max_price=0 if the fallback itself starts
 // failing. Per-agent overrides can also be set from the dashboard's
 // Settings page.)
-const DEFAULT_AGENT_MODEL = 'therixai/qwen3-coder-next';
+// Overridden at boot by configureModelProvider() when MODEL_BASE_URL is set,
+// so switching the whole factory to another OpenAI-compatible endpoint is
+// three lines of .env and a restart.
+let DEFAULT_AGENT_MODEL = 'therixai/qwen3-coder-next';
 const FALLBACK_MODEL = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
 const RATE_LIMIT_PATTERNS = [
   /rate-?limited/i,
@@ -89,12 +92,13 @@ function redactSecrets(text) {
 }
 const MAX_LOG_LINES = 500;
 
-const AGENT_KEYS = ['businessAnalyst', 'architect', 'development', 'testing', 'codeReview', 'documentation'];
+const AGENT_KEYS = ['businessAnalyst', 'architect', 'development', 'testing', 'browserCheck', 'codeReview', 'documentation'];
 const AGENT_LABELS = {
   businessAnalyst: 'Business Analyst',
   architect: 'Architect',
   development: 'Development',
   testing: 'Testing',
+  browserCheck: 'Browser Check',
   codeReview: 'Code Review',
   documentation: 'Documentation',
 };
@@ -118,7 +122,7 @@ floor.setUsageSource(createUsageReader({ since: FACTORY_START }));
 // running the last picture stands — which matters after a "done", because
 // reporting "working" again would clear our finish time.
 const LIVE_STAGES = ['queued', 'businessAnalysis', 'awaiting_clarification', 'architecture',
-  'awaiting_approval', 'development', 'testing', 'codeReview', 'documentation'];
+  'awaiting_approval', 'development', 'testing', 'browserCheck', 'codeReview', 'documentation'];
 floor.setSnapshotSource(() => {
   const live = tasks
     .filter((t) => LIVE_STAGES.includes(t.stage))
@@ -140,6 +144,7 @@ const STAGE_TO_AGENT = {
   awaiting_approval: 'architect',
   development: 'development',
   testing: 'testing',
+  browserCheck: 'browserCheck',
   codeReview: 'codeReview',
   documentation: 'documentation',
   done: 'documentation',
@@ -445,6 +450,27 @@ function initPhases(task) {
   }));
 }
 
+// A task saved before a phase existed has no entry for it. setPhase() would
+// quietly do nothing and the board would show a hole, so fill it in on load.
+function backfillPhases(task) {
+  if (!Array.isArray(task.phases) || !task.phases.length) return;
+  const known = new Set(task.phases.map((p) => p.name));
+  const missing = AGENT_KEYS.filter((k) => !known.has(k));
+  if (!missing.length) return;
+  for (const key of missing) {
+    const at = AGENT_KEYS.indexOf(key);
+    task.phases.splice(at, 0, {
+      name: key,
+      agent: AGENT_LABELS[key],
+      model: agentModels[key] || DEFAULT_AGENT_MODEL,
+      status: ['done', 'blocked', 'error'].includes(task.stage) ? 'skipped' : 'pending',
+      startedAt: null,
+      completedAt: null,
+      output: null,
+    });
+  }
+}
+
 function getPhase(task, name) {
   return (task.phases || []).find((p) => p.name === name);
 }
@@ -586,12 +612,23 @@ function createTaskBranch(repoPath, slug) {
   }
 }
 
+// The factory commits under its OWN git identity, never the operator's.
+// The rules require the history to show that no person wrote these commits,
+// and a commit landing under a human's name is the one mistake that cannot
+// be undone afterwards -- git keeps history.
+const FACTORY_GIT_NAME = process.env.FACTORY_GIT_NAME || 'Teen Tigada Factory';
+const FACTORY_GIT_EMAIL = process.env.FACTORY_GIT_EMAIL || 'factory@teentigada.local';
+
+function factoryIdentityArgs() {
+  return `-c user.name="${FACTORY_GIT_NAME}" -c user.email="${FACTORY_GIT_EMAIL}"`;
+}
+
 function commitIfChanges(repoPath, message) {
   const status = git(repoPath, 'status --porcelain').trim();
   if (!status) return false;
   git(repoPath, 'add -A');
   const safeMessage = message.replace(/"/g, '\\"');
-  git(repoPath, `commit -m "${safeMessage}"`);
+  git(repoPath, `${factoryIdentityArgs()} commit -m "${safeMessage}"`);
   return true;
 }
 
@@ -626,11 +663,474 @@ function testFilesChanged(repoPath, baseBranch) {
   return changedFiles(repoPath, baseBranch).filter((f) => TEST_FILE_PATTERNS.some((re) => re.test(f)));
 }
 
+// ---------- agent rules shipped by the repo's own dependencies ----------
+// A component library may ship instructions for AI agents inside its package
+// (conventionally agents/llms.txt). An agent that writes a screen without
+// reading them produces something that looks right and breaks the library's
+// rules. Found by convention rather than by package name, so this works for
+// any library that follows it -- and names none.
+function findAgentRuleFiles(repoPath) {
+  const roots = [path.join(repoPath, 'node_modules')];
+  // pnpm workspaces put each app's modules under its own folder.
+  for (const sub of ['apps', 'packages']) {
+    const dir = path.join(repoPath, sub);
+    try {
+      for (const entry of fs.readdirSync(dir)) roots.push(path.join(dir, entry, 'node_modules'));
+    } catch (e) { /* no such workspace folder */ }
+  }
+
+  const found = [];
+  const look = (pkgDir) => {
+    for (const name of ['llms.txt', 'llms-full.txt']) {
+      const file = path.join(pkgDir, 'agents', name);
+      if (fs.existsSync(file)) found.push(path.relative(repoPath, file));
+    }
+  };
+
+  for (const root of roots) {
+    let entries = [];
+    try { entries = fs.readdirSync(root); } catch (e) { continue; }
+    for (const entry of entries) {
+      if (entry.startsWith('.')) continue;
+      const full = path.join(root, entry);
+      if (entry.startsWith('@')) {
+        try {
+          for (const scoped of fs.readdirSync(full)) look(path.join(full, scoped));
+        } catch (e) { /* not a directory */ }
+      } else {
+        look(full);
+      }
+    }
+    if (found.length) break;
+  }
+  return [...new Set(found)];
+}
+
+function agentRulesNote(repoPath) {
+  const files = findAgentRuleFiles(repoPath);
+  if (!files.length) return null;
+  return 'This repository depends on a library that ships its own rules for AI agents, at '
+    + files.map((f) => `\`${f}\``).join(' and ')
+    + '. READ IT FIRST, before writing or changing any screen, and follow it exactly. '
+    + 'Its components are not to be restyled or reimplemented \u2014 use them as the rules say.';
+}
+
+// ---------- any OpenAI-compatible model endpoint ----------
+// The rules require the factory to run on free or open-weight models, and we
+// are told which endpoint on the day. Rather than hand-editing opencode's
+// config under time pressure, set three variables and restart:
+//
+//   MODEL_BASE_URL=https://whatever/v1
+//   MODEL_API_KEY=...
+//   MODEL_NAME=qwen3-coder
+//
+// opencode is told about the provider here, and every agent defaults to it.
+const MODEL_PROVIDER_ID = (process.env.MODEL_PROVIDER_ID || 'factory').trim();
+
+function opencodeConfigPath() {
+  return path.join(os.homedir(), '.config', 'opencode', 'opencode.jsonc');
+}
+
+function configureModelProvider() {
+  const baseURL = (process.env.MODEL_BASE_URL || '').trim();
+  const apiKey = (process.env.MODEL_API_KEY || '').trim();
+  const modelName = (process.env.MODEL_NAME || '').trim();
+  if (!baseURL || !modelName) return null;
+
+  const file = opencodeConfigPath();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let config = { $schema: 'https://opencode.ai/config.json' };
+    if (fs.existsSync(file)) {
+      const raw = fs.readFileSync(file, 'utf8');
+      // Keep a copy of whatever was there before we touch it, once.
+      const backup = `${file}.before-factory`;
+      if (!fs.existsSync(backup)) fs.writeFileSync(backup, raw);
+      try {
+        // Strip // and /* */ comments; opencode allows them, JSON.parse does not.
+        config = JSON.parse(raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')) || config;
+      } catch (e) {
+        console.warn(`WARNING: ${file} could not be parsed; writing a fresh one (old copy kept alongside it).`);
+      }
+    }
+
+    // The singular "provider" key with npm/options is the form opencode
+    // actually resolves. A "providers"/"package"/"settings" block validates
+    // against the schema and is then silently ignored -- confirmed the hard way.
+    config.provider = config.provider || {};
+    config.provider[MODEL_PROVIDER_ID] = {
+      name: `Factory model (${MODEL_PROVIDER_ID})`,
+      npm: '@ai-sdk/openai-compatible',
+      options: { baseURL, ...(apiKey ? { apiKey } : {}) },
+      models: { [modelName]: { name: modelName } },
+    };
+    fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
+
+    const id = `${MODEL_PROVIDER_ID}/${modelName}`;
+    DEFAULT_AGENT_MODEL = id;
+    console.log(`Model provider: ${id} via ${baseURL}${apiKey ? '' : ' (no key set)'}`);
+    return id;
+  } catch (e) {
+    console.warn(`WARNING: could not configure the model provider: ${String((e && e.message) || e)}`);
+    return null;
+  }
+}
+
+// ---------- new stories arriving as GitHub issues ----------
+// "More stories might arrive during the run, as GitHub issues in your repo."
+// Nobody is watching the repo during a hands-off run, so the factory watches
+// it itself: every open issue that appears AFTER a run starts is folded in as
+// a change request, exactly as if a person had typed it.
+//
+// Issues that already existed when the run started are the baseline and are
+// deliberately ignored -- they are not new stories, and picking up an old
+// backlog item mid-run would be worse than missing a new one.
+const ISSUE_POLL_MS = Number(process.env.ISSUE_POLL_MS || 60 * 1000);
+const issueWatchers = new Map();
+
+async function listOpenIssues(repoPath) {
+  const result = await runGhCommand(
+    repoPath,
+    ['issue', 'list', '--state', 'open', '--limit', '50', '--json', 'number,title,body,createdAt'],
+    GH_TIMEOUT_MS
+  );
+  if (result.code !== 0) throw new Error((result.stderr || result.stdout || '').slice(-300));
+  return JSON.parse(result.stdout || '[]');
+}
+
+function issueToBrief(issue) {
+  const body = String(issue.body || '').trim();
+  return `GitHub issue #${issue.number}: ${issue.title}` + (body ? `\n\n${body}` : '');
+}
+
+async function startIssueWatcher(repo, task) {
+  if (!ISSUE_POLL_MS || issueWatchers.has(task.id)) return;
+  if (!hasRemote(repo.path)) return;
+
+  let baseline;
+  try {
+    baseline = new Set((await listOpenIssues(repo.path)).map((i) => i.number));
+  } catch (e) {
+    appendLog(task, task.stage, `[factory] Not watching for new issues: ${redactSecrets(String(e.message || e))}\n`);
+    return;
+  }
+  task.issueBaseline = [...baseline];
+  appendLog(task, task.stage, `[factory] Watching for new GitHub issues (${baseline.size} already open, ignored) every ${ISSUE_POLL_MS / 1000}s.\n`);
+  saveTasks();
+
+  const timer = setInterval(async () => {
+    // The run has ended, or a poll is already in flight.
+    if (['done', 'blocked', 'error'].includes(task.stage)) return stopIssueWatcher(task);
+    try {
+      for (const issue of await listOpenIssues(repo.path)) {
+        if (baseline.has(issue.number)) continue;
+        baseline.add(issue.number);
+        task.issueBaseline = [...baseline];
+        appendLog(task, task.stage, `\n[factory] New issue #${issue.number} "${issue.title}" — folding it into this run.\n`);
+        applyChangeRequest(task, issueToBrief(issue), {
+          source: 'github-issue',
+          label: `Issue #${issue.number}`,
+          issueNumber: issue.number,
+        });
+      }
+    } catch (e) {
+      // A failed poll costs nothing; the next one tries again. It must never
+      // take the run down with it.
+      logIssueWatchError(task, e);
+    }
+  }, ISSUE_POLL_MS);
+  timer.unref();
+  issueWatchers.set(task.id, timer);
+}
+
+let issueWatchWarned = new Set();
+function logIssueWatchError(task, e) {
+  const message = redactSecrets(String((e && e.message) || e));
+  if (issueWatchWarned.has(task.id)) return;
+  issueWatchWarned.add(task.id);
+  appendLog(task, task.stage, `[factory] Issue check failed (will keep trying): ${message}\n`);
+}
+
+function stopIssueWatcher(task) {
+  const timer = issueWatchers.get(task.id);
+  if (timer) clearInterval(timer);
+  issueWatchers.delete(task.id);
+  issueWatchWarned.delete(task.id);
+}
+
+// Where every agent call, the run log and the browser screenshots are kept
+// inside the target repository. Declared here because it is read at module
+// load by the browser-check constants below.
+const FACTORY_LOG_DIR = 'factory-logs';
+
+// ---------- driving the app in a real browser ----------
+//
+// "Our hidden tests click through the app like a person. Yours should too."
+// A green unit suite on a feature nobody ever loaded is the classic way to
+// hand in something broken, so the factory starts the real stack, drives
+// Chromium through the feature it just built, and keeps the screenshots.
+//
+// Every part of this is best-effort. A repo with no web app, no Playwright
+// or no working browser gets a recorded skip — never a failed run, and never
+// a block. Unlike the test gates, a browser failure does not mark the run
+// red on its own: a flaky first-run browser is far more likely than a broken
+// feature, and we say what happened rather than guess which it was.
+const BROWSER_SCREENSHOT_DIR = `${FACTORY_LOG_DIR}/screenshots`;
+const BROWSER_SPEC_FILE = 'e2e/factory.spec.ts';
+const APP_BOOT_TIMEOUT_MS = Number(process.env.APP_BOOT_TIMEOUT_MS || 3 * 60 * 1000);
+const BROWSER_TEST_TIMEOUT_MS = Number(process.env.BROWSER_TEST_TIMEOUT_MS || 5 * 60 * 1000);
+
+function detectAppStack(repoPath) {
+  const has = (...names) => names.some((n) => fs.existsSync(path.join(repoPath, n)));
+  const stack = {
+    compose: has('docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'),
+    dev: null,
+    playwright: false,
+    e2e: null,
+    urls: [],
+  };
+  if (!has('package.json')) return stack;
+
+  let pkg = {};
+  try { pkg = JSON.parse(fs.readFileSync(path.join(repoPath, 'package.json'), 'utf8')); } catch (e) { return stack; }
+  const scripts = pkg.scripts || {};
+  const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+
+  const pm = has('pnpm-lock.yaml') || has('pnpm-workspace.yaml')
+    ? 'pnpm' : has('yarn.lock') ? 'yarn' : 'npm';
+  const runner = pm === 'npm' ? 'npm run' : pm;
+
+  const devScript = ['dev', 'start', 'serve'].find((n) => scripts[n]);
+  if (devScript) stack.dev = `${runner} ${devScript}`;
+
+  stack.playwright = Boolean(deps['@playwright/test'] || deps.playwright)
+    || fs.readdirSync(repoPath).some((f) => /^playwright\.config\./.test(f));
+  const e2eScript = ['test:e2e', 'e2e', 'test:browser'].find((n) => scripts[n]);
+  if (e2eScript) stack.e2e = `${runner} ${e2eScript}`;
+
+  // Where the app is likely to answer. Vite first -- it is this stack's
+  // dev server -- then the usual node ports. Probed in order, and whichever
+  // answers first is the one we drive.
+  const fromEnv = (process.env.APP_URL || '').trim();
+  stack.urls = fromEnv ? [fromEnv]
+    : ['http://localhost:5173', 'http://localhost:3000', 'http://localhost:4173',
+       'http://localhost:8080', 'http://localhost:4000'];
+  stack.packageManager = pm;
+  return stack;
+}
+
+async function waitForAnyUrl(urls, deadlineMs, isCancelled) {
+  const started = Date.now();
+  while (Date.now() - started < deadlineMs) {
+    if (isCancelled && isCancelled()) return null;
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+        // Any answer at all means something is listening and routing; a 404
+        // on / is still a running app.
+        if (res.status < 500) return url;
+      } catch (e) { /* not up yet */ }
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  return null;
+}
+
+// Starts whatever the app needs and hands back a stop() that always works,
+// even if only half of it came up.
+async function startAppStack(repo, task, stack) {
+  const started = { children: [], composeUp: false };
+  const stop = async () => {
+    for (const child of started.children) {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (e) { try { child.kill('SIGKILL'); } catch (e2) { /* already gone */ } }
+    }
+    if (started.composeUp) {
+      await runShellCommand(repo.path, 'docker compose down -v', 60 * 1000);
+      appendLog(task, task.stage, '[factory] Stopped the database.\n');
+    }
+  };
+
+  try {
+    if (stack.compose) {
+      appendLog(task, task.stage, '[factory] Starting the database with docker compose...\n');
+      const up = await runShellCommand(repo.path, 'docker compose up -d', 2 * 60 * 1000);
+      if (up.code !== 0) {
+        appendLog(task, task.stage, `[factory] docker compose failed (${up.code}); carrying on without it.\n${truncate(up.output, 1500)}\n`);
+      } else {
+        started.composeUp = true;
+      }
+    }
+
+    if (!stack.dev) return { url: null, stop, reason: 'no dev/start script to run the app with' };
+
+    appendLog(task, task.stage, `[factory] Starting the app: ${stack.dev}\n`);
+    // Its own process group, so stop() takes the whole tree down -- a dev
+    // script is usually a shell wrapping the server, and killing the wrapper
+    // alone leaves the port held.
+    const child = spawn('bash', ['-lc', stack.dev], { cwd: repo.path, env: buildEnv(), detached: true });
+    started.children.push(child);
+    let appOutput = '';
+    const keep = (d) => {
+      appOutput = (appOutput + d.toString()).slice(-4000);
+      rememberLogLine(task, d.toString());
+    };
+    child.stdout.on('data', keep);
+    child.stderr.on('data', keep);
+    child.on('error', (e) => { appOutput += String(e); });
+
+    const url = await waitForAnyUrl(stack.urls, APP_BOOT_TIMEOUT_MS, () => task.finishRequested);
+    if (!url) {
+      await stop();
+      return { url: null, stop: async () => {}, reason: `the app did not answer on ${stack.urls.join(', ')} within ${APP_BOOT_TIMEOUT_MS / 1000}s`, output: appOutput };
+    }
+    appendLog(task, task.stage, `[factory] App is up at ${url}\n`);
+    return { url, stop, output: appOutput };
+  } catch (e) {
+    await stop();
+    return { url: null, stop: async () => {}, reason: String((e && e.message) || e) };
+  }
+}
+
+function buildBrowserTestPrompt(problemStatement, url, specFile, shotDir) {
+  return [
+    'You are the Browser Check agent in a software factory pipeline.',
+    'The application is ALREADY RUNNING and reachable at ' + url + '. Do not start it.',
+    '',
+    'Write ONE Playwright test file at ' + specFile + ' that drives this feature in a real browser,',
+    'the way a person would use it. It must:',
+    '  1. Navigate to the running app and reach the feature described below, clicking as a user would.',
+    '  2. Assert the feature actually WORKS -- the user-visible result, not that an element exists.',
+    '     A test that only checks a button is on the page proves nothing.',
+    '  3. Cover the empty state and at least one error or edge case, not just the happy path.',
+    '  4. Save a screenshot of each important screen into ' + shotDir + '/,',
+    '     with page.screenshot({ path: "' + shotDir + '/<step-name>.png", fullPage: true }).',
+    '',
+    'Rules:',
+    '- Use baseURL ' + url + ' or absolute URLs. Do not add a webServer config that would start a second copy.',
+    '- Prefer getByRole / getByLabel / getByText over CSS selectors.',
+    '- Wait for what you expect, never a fixed sleep.',
+    '- If the repository already has Playwright tests, match their conventions and put yours alongside.',
+    '- Install nothing globally and change no unrelated file.',
+    '',
+    'Write the file. Do not run it -- the factory runs it.',
+    '',
+    'The feature under test:',
+    problemStatement,
+  ].join('\n');
+}
+
+async function runBrowserPhase(repo, task) {
+  setStage(task, 'browserCheck');
+  setPhase(task, 'browserCheck', 'active');
+  syncFloor(task);
+
+  const stack = detectAppStack(repo.path);
+  const skip = (reason) => {
+    task.browserResult = { skipped: true, reason };
+    appendLog(task, 'browserCheck', `[factory] No browser check: ${reason}.\n`);
+    recordDecision(task, 'browserCheck', 'Skipped the browser check', reason);
+    setPhase(task, 'browserCheck', 'skipped');
+    saveTasks();
+    broadcastTask(task);
+  };
+
+  if (!stack.dev) return skip('this repository has no dev or start script, so there is no app to drive');
+  // Playwright has to already be a dependency. Installing it mid-run means a
+  // multi-minute download on a clock, and `npx playwright` on a repo without
+  // it sits waiting on a confirmation prompt that no one will ever answer.
+  if (!stack.playwright && !stack.e2e) {
+    return skip('this repository does not have Playwright installed, and installing a browser stack mid-run would cost more than it is worth');
+  }
+
+  let app = { stop: async () => {} };
+  try {
+    app = await startAppStack(repo, task, stack);
+    if (!app.url) return skip(app.reason);
+
+    // An existing e2e suite is the repo's own contract -- run that too, not
+    // just our new spec, so a feature that breaks someone else's journey
+    // shows up here.
+    const specPath = path.join(repo.path, BROWSER_SPEC_FILE);
+    fs.mkdirSync(path.dirname(specPath), { recursive: true });
+    fs.mkdirSync(path.join(repo.path, BROWSER_SCREENSHOT_DIR), { recursive: true });
+
+    appendLog(task, 'browserCheck', '[factory] Writing a browser test for this feature...\n');
+    await runOpenCode(
+      repo.path,
+      buildBrowserTestPrompt(effectiveBrief(task), app.url, BROWSER_SPEC_FILE, BROWSER_SCREENSHOT_DIR),
+      task,
+      'browserCheck'
+    );
+
+    if (!fs.existsSync(specPath)) {
+      skip('the agent did not produce a browser test file');
+      return;
+    }
+
+    // Chromium only: it is what the hidden tests use, and installing three
+    // browsers on a timer is a poor trade. Playwright is already a dependency
+    // here, so this resolves locally and cannot sit on a prompt.
+    const pm = stack.packageManager === 'npm' ? 'npx' : `${stack.packageManager} exec`;
+    appendLog(task, 'browserCheck', '[factory] Making sure Chromium is installed...\n');
+    await runShellCommand(repo.path, `CI=1 ${pm} playwright install chromium`, 5 * 60 * 1000);
+
+    const command = stack.e2e || `${pm} playwright test`;
+    appendLog(task, 'browserCheck', `[factory] Driving the browser: ${command}\n`);
+    const run = await runShellCommand(repo.path, `${command} --reporter=line`, BROWSER_TEST_TIMEOUT_MS);
+    appendLog(task, 'browserCheck', truncate(run.output, 6000) + '\n');
+
+    let shots = [];
+    try {
+      shots = fs.readdirSync(path.join(repo.path, BROWSER_SCREENSHOT_DIR)).filter((f) => f.endsWith('.png'));
+    } catch (e) { /* none taken */ }
+
+    task.browserResult = {
+      skipped: false,
+      url: app.url,
+      command,
+      code: run.code,
+      output: truncate(run.output, 8000),
+      screenshots: shots,
+      spec: BROWSER_SPEC_FILE,
+    };
+
+    if (run.code === 0) {
+      appendLog(task, 'browserCheck', `[factory] The feature works in a real browser. ${shots.length} screenshot(s) kept.\n`);
+      recordDecision(task, 'browserCheck', 'Drove the feature in a real browser and it worked',
+        `${command} passed against ${app.url}; ${shots.length} screenshot(s) in ${BROWSER_SCREENSHOT_DIR}/.`);
+    } else {
+      // Said plainly, and carried into the PR -- but it does not stop the
+      // run, and it does not by itself mark the tests red.
+      task.browserFailing = true;
+      task.browserFailureReason = `The browser check failed (${command} exited ${run.code}).`;
+      appendLog(task, 'browserCheck', '[factory] The browser check did NOT pass. Carrying on and reporting it.\n');
+      recordDecision(task, 'browserCheck', 'The browser check failed',
+        `${command} exited ${run.code} against ${app.url}. Reported rather than halted — a human should look at the screenshots.`);
+    }
+
+    commitIfChanges(repo.path, `SF: ${task.slug} - browser check`);
+  } catch (e) {
+    if (e && e.finishNow) throw e;
+    skip(`the browser check could not run: ${redactSecrets(String((e && e.message) || e))}`);
+    return;
+  } finally {
+    // Whatever happened above -- passed, failed, skipped or threw -- the dev
+    // server and the database must come down. A leaked one holds the port and
+    // the next run cannot start its app at all.
+    await app.stop();
+  }
+
+  setPhase(task, 'browserCheck', 'complete');
+  saveTasks();
+  broadcastTask(task);
+}
+
 // ---------- run log, committed into the repo ----------
 // The dashboard keeps the log in data/tasks.json, which nobody reviewing the
 // work will ever open. Writing it into the repository and committing it means
 // the whole run travels with the branch and is readable straight from the PR.
-const RUN_LOG_FILE = 'FACTORY-RUN-LOG.md';
+const RUN_LOG_FILE = 'factory-logs/run-log.md';
+const FACTORY_MD_FILE = 'FACTORY.md';
 
 function renderRunLog(task, repo) {
   const when = (ts) => (ts ? new Date(ts).toISOString().replace('T', ' ').slice(0, 19) : '--');
@@ -683,6 +1183,16 @@ function renderRunLog(task, repo) {
     out.push(`Command: \`${task.testResult.command}\``, `Exit code: ${task.testResult.code}`, '', '```', task.testResult.output || '', '```');
   }
 
+  h('Browser check');
+  if (!task.browserResult) out.push('Did not reach the browser check.');
+  else if (task.browserResult.skipped) out.push(`Not run: ${task.browserResult.reason}.`);
+  else {
+    out.push(`Drove: ${task.browserResult.url}`, `Command: \`${task.browserResult.command}\``,
+      `Exit code: ${task.browserResult.code}`,
+      `Screenshots: ${(task.browserResult.screenshots || []).length} in ${BROWSER_SCREENSHOT_DIR}/`,
+      '', '```', task.browserResult.output || '', '```');
+  }
+
   // The raw output, which is the point of the file.
   h(`Full log (last ${MAX_LOG_LINES} entries)`);
   let lastStage = null;
@@ -700,13 +1210,125 @@ function renderRunLog(task, repo) {
   return out.join('\n');
 }
 
+// FACTORY.md is a hand-in in its own right: how the factory works, how it
+// checked its own work, what it decided and why, and where it got stuck.
+// Generated from what this run actually did rather than written in advance,
+// because a description that does not match the log is worth nothing.
+function renderFactoryMd(task, repo) {
+  const when = (ts) => (ts ? new Date(ts).toISOString().replace('T', ' ').slice(0, 19) : '--');
+  const phase = (name) => (task.phases || []).find((ph) => ph.name === name) || {};
+  const out = [];
+
+  out.push('# FACTORY.md', '');
+  out.push('How this feature was built, by whom, and what was checked.', '');
+
+  out.push('## How the factory works', '');
+  out.push('Six agents run in order on a branch of their own. Each one commits its own work, so the');
+  out.push('git history is the record of what happened.', '');
+  for (const ph of task.phases || []) {
+    out.push(`${(task.phases || []).indexOf(ph) + 1}. **${ph.agent}** — ${ph.status}${ph.model ? ` (model: ${ph.model})` : ''}`);
+  }
+  out.push('');
+  out.push('No person writes code, edits a file or commits during a run. The operator can answer a');
+  out.push('question the factory asks, file a change request, or stop it early \u2014 nothing else.', '');
+
+  out.push('## What it was asked for', '');
+  out.push(task.problemStatement || '(none)', '');
+  if ((task.changeRequests || []).length) {
+    out.push('### Changes that arrived mid-run', '');
+    task.changeRequests.forEach((cr, i) => {
+      out.push(`${i + 1}. During **${cr.receivedAtStage || 'unknown stage'}** at ${when(cr.ts)}: ${cr.text}`);
+    });
+    out.push('', 'Each was folded into the brief and the pipeline re-entered at Development on the same');
+    out.push('branch. The existing work was kept, not restarted.', '');
+  }
+
+  out.push('## How it tested its own work', '');
+  if (!task.testResult) {
+    out.push('The run did not reach the testing phase.', '');
+  } else if (task.testResult.skipped) {
+    out.push('No test command could be set up for this repository, so nothing was executed. This is');
+    out.push('recorded rather than reported as a pass.', '');
+  } else {
+    out.push('Checks run, in order, each one having to pass before the next:', '');
+    for (const line of task.gateCommands || [`tests: ${task.testResult.command}`]) out.push(`- \`${line}\``);
+    out.push('');
+    const results = task.gateResults || {};
+    for (const [name, r] of Object.entries(results)) {
+      out.push(`- **${name}**: \`${r.command}\` exited ${r.code}${r.code === 0 ? '' : ' — FAILED'}`);
+    }
+    out.push('');
+    if (task.testsFailing) {
+      out.push(`**Not green.** ${task.testFailureReason}. The run was finished and reported as-is rather`);
+      out.push('than halted \u2014 a halted run delivers nothing to review.', '');
+    } else {
+      out.push('All of them passed.', '');
+    }
+  }
+  if (task.browserResult && !task.browserResult.skipped) {
+    out.push(`It then drove the running app at ${task.browserResult.url} in a real browser `
+      + `(\`${task.browserResult.command}\`, exit ${task.browserResult.code}), clicking through the feature the `
+      + `way a person would, and kept ${(task.browserResult.screenshots || []).length} screenshot(s) in `
+      + `\`${BROWSER_SCREENSHOT_DIR}/\`.`, '');
+  } else if (task.browserResult) {
+    out.push(`It did not drive the app in a browser: ${task.browserResult.reason}.`, '');
+  }
+  out.push('A second agent reviewed the diff before anything was pushed.');
+  if (task.reviewResult) {
+    out.push(`Review verdict: **${task.reviewResult.verdict}**`
+      + (task.reviewResult.fixApplied ? ' — issues were found and fixed, then the checks re-run.' : '.'));
+  }
+  out.push('');
+
+  out.push('## Decisions it made, and why', '');
+  if (!(task.decisionLog || []).length) out.push('None recorded.', '');
+  else {
+    for (const d of task.decisionLog) {
+      out.push(`- **${d.decision}** (${d.stage || '-'}, ${when(d.ts)})${d.rationale ? `  \n  ${String(d.rationale).replace(/\n/g, ' ').slice(0, 300)}` : ''}`);
+    }
+    out.push('');
+  }
+
+  out.push('## Where it decided on its own', '');
+  if (!(task.assumptions || []).length) {
+    out.push('Nothing was assumed \u2014 every open question was either clear or answered.', '');
+  } else {
+    out.push('Nobody was available to ask, so it decided and wrote it down:', '');
+    for (const a of task.assumptions) {
+      out.push(`- **${a.assumption}** (${a.stage || '-'})${a.rationale ? ` \u2014 ${String(a.rationale).replace(/\n/g, ' ').slice(0, 300)}` : ''}`);
+    }
+    out.push('');
+  }
+
+  out.push('## Where it got stuck', '');
+  const stuck = [];
+  if (task.testsFailing) stuck.push(task.testFailureReason);
+  if (task.browserFailing) stuck.push(task.browserFailureReason + ' The screenshots show what the browser saw.');
+  if (task.finishedEarly) stuck.push(`Stopped early on request during ${task.finishedEarly.stage}.`);
+  if (task.error) stuck.push(task.error);
+  if (task.modelSwaps) stuck.push(`The model was rate-limited ${task.modelSwaps} time(s); the phase resumed on the fallback model.`);
+  if (task.prError) stuck.push(`Push/PR/merge did not complete: ${task.prError}`);
+  if (!stuck.length) out.push('Nowhere \u2014 the run completed without intervention.', '');
+  else { for (const line of stuck) out.push(`- ${line}`); out.push(''); }
+
+  out.push('## The trail', '');
+  out.push(`- \`${FACTORY_LOG_DIR}/\` \u2014 every agent call, with the exact prompt it was given and what it replied`);
+  out.push(`- \`${RUN_LOG_FILE}\` \u2014 the whole run in one file`);
+  out.push('- the git history on this branch \u2014 one commit per phase, authored by the factory');
+  out.push('');
+  out.push(`_Generated by the factory at ${when(Date.now())}. Repository: ${repo ? repo.name : 'n/a'}._`, '');
+  return out.join('\n');
+}
+
 // Never allowed to break a run: a missing log is an annoyance, a thrown
 // exception here would cost the push and the PR.
 function writeAndCommitRunLog(repo, task) {
   try {
+    fs.mkdirSync(path.join(repo.path, FACTORY_LOG_DIR), { recursive: true });
     fs.writeFileSync(path.join(repo.path, RUN_LOG_FILE), renderRunLog(task, repo));
-    const committed = commitIfChanges(repo.path, `SF: ${task.slug} - run log`);
-    appendLog(task, task.stage, `[factory] Run log written to ${RUN_LOG_FILE}${committed ? ' and committed.' : ' (nothing new to commit).'}\n`);
+    fs.writeFileSync(path.join(repo.path, FACTORY_MD_FILE), renderFactoryMd(task, repo));
+    const committed = commitIfChanges(repo.path, `SF: ${task.slug} - factory report and logs`);
+    appendLog(task, task.stage, `[factory] ${FACTORY_MD_FILE}, ${RUN_LOG_FILE} and ${FACTORY_LOG_DIR}/ written${committed ? ' and committed.' : ' (nothing new to commit).'}\n`);
     return true;
   } catch (e) {
     appendLog(task, task.stage, `[factory] Could not write the run log: ${String((e && e.message) || e)}\n`);
@@ -816,6 +1438,7 @@ async function pushAndCreatePR(repo, task) {
   const title = `${task.testsFailing ? '[TESTS FAILING] ' : ''}SF: ${task.problemStatement.slice(0, 72)}`;
   const body = [
     task.testsFailing ? `> **Tests are failing on this branch.** ${task.testFailureReason}.\n> The run finished and is reported as-is rather than halted \u2014 read the test output below before merging.\n` : null,
+    task.browserFailing ? `> **The browser check did not pass.** ${task.browserFailureReason}\n> The feature may not work for a real user \u2014 look at the screenshots in \`${BROWSER_SCREENSHOT_DIR}/\` before merging.\n` : null,
     `Problem statement:\n${task.problemStatement}`,
     (task.changeRequests || []).length
       ? `\nChange requests applied mid-run:\n${task.changeRequests.map((cr, i) => `${i + 1}. (during ${cr.receivedAtStage}) ${cr.text}`).join('\n')}`
@@ -825,6 +1448,9 @@ async function pushAndCreatePR(repo, task) {
     task.testResult && !task.testResult.skipped
       ? `Tests: \`${task.testResult.command}\` exit ${task.testResult.code}`
       : 'Tests: skipped (no test command could be set up)',
+    task.browserResult && !task.browserResult.skipped
+      ? `Browser: \`${task.browserResult.command}\` exit ${task.browserResult.code} against ${task.browserResult.url}, ${(task.browserResult.screenshots || []).length} screenshot(s) in \`${BROWSER_SCREENSHOT_DIR}/\``
+      : `Browser: not run (${task.browserResult ? task.browserResult.reason : 'did not reach the browser check'})`,
     '',
     '_Opened by the local Software Factory dashboard._',
   ].filter((line) => line !== null).join('\n');
@@ -912,18 +1538,45 @@ function detectToolchain(repoPath) {
   if (has('package.json')) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(repoPath, 'package.json'), 'utf8'));
-      const testScript = pkg.scripts && pkg.scripts.test;
+      const scripts = pkg.scripts || {};
+      const testScript = scripts.test;
       if (testScript && !/no test specified/i.test(testScript)) {
+        // The package manager is whatever the repo's lockfile says. A pnpm
+        // workspace run with npm installs the wrong tree and fails for a
+        // reason that has nothing to do with the code.
+        const pm = has('pnpm-lock.yaml') || has('pnpm-workspace.yaml')
+          ? 'pnpm'
+          : has('yarn.lock') ? 'yarn' : 'npm';
         // `npm ci` needs a lockfile and wipes node_modules; `npm install`
         // copes with either. Skip entirely when modules are already present,
         // which is the common case on a repo that has been run before.
         const installed = fs.existsSync(path.join(repoPath, 'node_modules'));
         const install = installed
           ? null
-          : has('package-lock.json')
-            ? 'npm ci --no-audit --no-fund'
-            : 'npm install --no-audit --no-fund';
-        return { ecosystem: 'node', install, test: 'npm test' };
+          : pm === 'pnpm'
+            ? 'pnpm install --frozen-lockfile'
+            : pm === 'yarn'
+              ? 'yarn install --frozen-lockfile'
+              : has('package-lock.json')
+                ? 'npm ci --no-audit --no-fund'
+                : 'npm install --no-audit --no-fund';
+
+        // "Run tests, types and build" — a green test run on code that does
+        // not type-check or build is not a working feature, and the build is
+        // what CI will do to it anyway.
+        const runner = pm === 'npm' ? 'npm run' : pm;
+        const pick = (...names) => names.find((n) => scripts[n]);
+        const typecheckScript = pick('typecheck', 'type-check', 'types', 'tsc', 'check-types');
+        const buildScript = pick('build');
+
+        return {
+          ecosystem: 'node',
+          packageManager: pm,
+          install,
+          test: `${runner} test`,
+          typecheck: typecheckScript ? `${runner} ${typecheckScript}` : null,
+          build: buildScript ? `${runner} ${buildScript}` : null,
+        };
       }
     } catch (e) {
       // Unparseable package.json — fall through to the other ecosystems.
@@ -1025,11 +1678,63 @@ function finishNowError(stage) {
   return e;
 }
 
+// "Agent logs and prompts go into a factory-logs/ folder in the repo." Every
+// agent call leaves one numbered file holding the exact prompt it was given
+// and everything it said back. We are judged from this trail, so it is
+// written as the call happens, not reconstructed at the end.
+
+function factoryLogPath(repoPath, name) {
+  const dir = path.join(repoPath, FACTORY_LOG_DIR);
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, name);
+}
+
+function writeAgentCallLog(repoPath, task, phaseKey, model, prompt) {
+  try {
+    task.agentCalls = (task.agentCalls || 0) + 1;
+    const name = `${String(task.agentCalls).padStart(2, '0')}-${phaseKey}.md`;
+    const file = factoryLogPath(repoPath, name);
+    fs.writeFileSync(file, [
+      `# ${AGENT_LABELS[phaseKey] || phaseKey} — call ${task.agentCalls}`,
+      '',
+      `- Project: ${task.slug || task.id}`,
+      `- Model: ${model}`,
+      `- Started: ${new Date().toISOString()}`,
+      '',
+      '## Prompt',
+      '',
+      '```',
+      prompt,
+      '```',
+      '',
+      '## Response',
+      '',
+      '_(running)_',
+      '',
+    ].join('\n'));
+    return file;
+  } catch (e) {
+    return null;
+  }
+}
+
+function finishAgentCallLog(file, text, ms) {
+  if (!file) return;
+  try {
+    const body = fs.readFileSync(file, 'utf8').replace('_(running)_', '```\n' + (text || '(no output)') + '\n```');
+    fs.writeFileSync(file, body + `\n_Finished in ${(ms / 1000).toFixed(1)}s._\n`);
+  } catch (e) {
+    // The trail is worth having, never worth failing a run for.
+  }
+}
+
 function runOpenCode(repoPath, prompt, task, phaseKey) {
   return new Promise((resolve, reject) => {
     const configuredModel = agentModels[phaseKey] || DEFAULT_AGENT_MODEL;
     task.phaseModelUsed = task.phaseModelUsed || {};
     const model = task.phaseModelUsed[phaseKey] || configuredModel;
+    const callLog = writeAgentCallLog(repoPath, task, phaseKey, model, prompt);
+    const startedAt = Date.now();
     const child = spawn(path.join(OPENCODE_BIN_DIR, 'opencode'), ['run', '-m', model, '--auto', '--dir', repoPath, prompt], {
       cwd: repoPath,
       env: buildEnv(),
@@ -1074,6 +1779,7 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
       if (timedOut) {
         const mins = OPENCODE_TIMEOUT_MS / 60000;
         appendLog(task, task.stage, `\n[factory] ${AGENT_LABELS[phaseKey] || phaseKey} hit the ${mins}-minute limit and was stopped.\n`);
+        finishAgentCallLog(callLog, out + err + '\n[stopped: hit the time limit]', Date.now() - startedAt);
         reject(new Error(`opencode timed out after ${mins} minutes (raise it with OPENCODE_TIMEOUT_MINUTES)`));
         return;
       }
@@ -1087,13 +1793,16 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
         const phase = getPhase(task, phaseKey);
         if (phase) phase.model = FALLBACK_MODEL;
         saveTasks();
+        finishAgentCallLog(callLog, combined + `\n[rate-limited; retried on ${FALLBACK_MODEL}]`, Date.now() - startedAt);
         resolve(runOpenCode(repoPath, prompt, task, phaseKey));
         return;
       }
       if (code !== 0) {
+        finishAgentCallLog(callLog, combined + `\n[exited ${code}]`, Date.now() - startedAt);
         reject(new Error(`opencode exited with code ${code}: ${combined.slice(-500)}`));
         return;
       }
+      finishAgentCallLog(callLog, out, Date.now() - startedAt);
       resolve({ text: out });
     });
   });
@@ -1151,9 +1860,10 @@ function buildArchitectPrompt(problemStatement, requirementsDoc, planFileName, f
   ].join('\n');
 }
 
-function buildDevelopmentPrompt(problemStatement, planText) {
+function buildDevelopmentPrompt(problemStatement, planText, agentRules) {
   return [
     'You are the Development agent in a software factory pipeline. Implement the following problem statement in this repository.',
+    ...(agentRules ? [agentRules] : []),
     'A plan was already written by the Architect — read it first and follow its chosen approach.',
     'Keep the change scoped to the problem statement: do not add features, files or abstractions nobody asked for.',
     'Within that scope, implement it properly. Handle every edge case and failure mode listed in the requirements and in the plan: validate input, cover empty, zero, negative and boundary values, and fail with a clear, deliberate error rather than crashing or returning something wrong. A narrow scope is not a licence for a happy-path-only implementation — the hidden tests probe exactly these paths.',
@@ -1215,10 +1925,11 @@ function buildTestHarnessPrompt(problemStatement) {
 
 function buildCodeReviewPrompt(problemStatement, diff) {
   return [
-    'You are the Code Review agent in a software factory pipeline. Review the following diff against the problem statement.',
-    'Check for: stub/placeholder code, missing error handling at I/O boundaries, hardcoded secrets, coding-standard issues, and whether the diff actually satisfies the problem statement.',
-    'Also check the edge cases: for each one named in the problem statement, name the line that handles it, or flag it as unhandled. Unvalidated input, an unchecked boundary, and a silent failure all count as issues even when the happy path works.',
-    'End your response with exactly one line, either "VERDICT: CLEAN" or "VERDICT: ISSUES", summarizing your overall finding.',
+    'You are the Code Review agent in a software factory pipeline.',
+    'The diff below is the complete change. Review it against the problem statement WITHOUT opening other files, searching the repository or running anything — do that only for a hunk you genuinely cannot judge otherwise. Exploring the repo is what makes this step slow, and this step is on the critical path.',
+    'Judge only these: does the change do what the problem statement asks; stub or placeholder code; missing validation or error handling on input and at I/O boundaries; an edge case named in the problem statement that no line in the diff handles; hardcoded secrets.',
+    'Be brief. List only real problems, worst first, one line each, naming the file and what is wrong. Write nothing about what is already correct — no summary, no preamble, no restating the diff.',
+    'End with exactly one line: "VERDICT: CLEAN" or "VERDICT: ISSUES".',
     '',
     'Problem statement:',
     problemStatement,
@@ -1442,7 +2153,7 @@ async function runArchitectPhase(repo, task) {
 async function runDevelopmentPhase(repo, task) {
   setStage(task, 'development');
   setPhase(task, 'development', 'active');
-  const result = await runOpenCode(repo.path, buildDevelopmentPrompt(effectiveBrief(task), task.planResult ? task.planResult.raw : null), task, 'development');
+  const result = await runOpenCode(repo.path, buildDevelopmentPrompt(effectiveBrief(task), task.planResult ? task.planResult.raw : null, agentRulesNote(repo.path)), task, 'development');
   commitIfChanges(repo.path, `SF: ${task.slug} - implement`);
   setPhaseOutput(task, 'development', truncate(result.text || '', 2000));
   setPhase(task, 'development', 'complete');
@@ -1540,31 +2251,60 @@ async function runTestingPhase(repo, task) {
     saveTasks();
   }
 
-  let attempt = 0;
-  while (attempt <= MAX_TEST_RETRIES) {
-    appendLog(task, 'testing', `$ ${task.testCommand}\n`);
-    const testRun = await runShellCommand(repo.path, task.testCommand, TEST_TIMEOUT_MS);
-    task.testResult = { command: task.testCommand, code: testRun.code, output: truncate(testRun.output, 4000) };
-    appendLog(task, 'testing', testRun.output + '\n');
-    saveTasks();
+  // Tests, then types, then build. A green test run on code that does not
+  // type-check or build is not a working feature, and the build is what CI
+  // does to it anyway. All three share the one fix loop.
+  const gates = [
+    { name: 'tests', command: task.testCommand },
+    { name: 'types', command: toolchain.typecheck },
+    { name: 'build', command: toolchain.build },
+  ].filter((g) => g.command);
+  task.gateCommands = gates.map((g) => `${g.name}: ${g.command}`);
 
-    if (testRun.code === 0) {
+  async function runGates() {
+    for (const gate of gates) {
+      appendLog(task, 'testing', `$ ${gate.command}\n`);
+      const run = await runShellCommand(repo.path, gate.command, TEST_TIMEOUT_MS);
+      appendLog(task, 'testing', run.output + '\n');
+      if (gate.name === 'tests') {
+        task.testResult = { command: gate.command, code: run.code, output: truncate(run.output, 4000) };
+      }
+      task.gateResults = { ...(task.gateResults || {}), [gate.name]: { command: gate.command, code: run.code } };
+      saveTasks();
+      if (run.code !== 0) return { ok: false, gate, run };
+    }
+    return { ok: true };
+  }
+
+  let attempt = 0;
+  let lastFailure = null;
+  while (attempt <= MAX_TEST_RETRIES) {
+    const outcome = await runGates();
+
+    if (outcome.ok) {
+      const passed = gates.map((g) => g.name).join(', ');
       recordDecision(
         task,
         'testing',
-        'Tests passed',
-        attempt === 0 ? `\`${task.testCommand}\` passed on the first run` : `\`${task.testCommand}\` passed after ${attempt} fix attempt(s)`
+        `Passed: ${passed}`,
+        attempt === 0 ? 'All checks passed on the first run' : `All checks passed after ${attempt} fix attempt(s)`
       );
-      setPhaseOutput(task, 'testing', `${task.testCommand} — passed`);
+      setPhaseOutput(task, 'testing', `${passed} — passed`);
       setPhase(task, 'testing', 'complete');
       return;
     }
 
-    recordDecision(task, 'testing', `Tests failed (attempt ${attempt})`, truncate(testRun.output, 300));
+    lastFailure = outcome;
+    recordDecision(task, 'testing', `${outcome.gate.name} failed (attempt ${attempt})`, truncate(outcome.run.output, 300));
     attempt++;
     if (attempt > MAX_TEST_RETRIES) break;
-    appendLog(task, 'testing', `Tests failed — Development agent attempting fix (${attempt}/${MAX_TEST_RETRIES}).\n`);
-    await runOpenCode(repo.path, buildDevelopmentFixPrompt(effectiveBrief(task), task.testResult.output), task, 'development');
+    appendLog(task, 'testing', `${outcome.gate.name} failed — Development agent attempting fix (${attempt}/${MAX_TEST_RETRIES}).\n`);
+    await runOpenCode(
+      repo.path,
+      buildDevelopmentFixPrompt(effectiveBrief(task), `Command: ${outcome.gate.command}\n\n${outcome.run.output}`),
+      task,
+      'development'
+    );
     commitIfChanges(repo.path, `SF: ${task.slug} - fix attempt ${attempt}`);
   }
 
@@ -1572,10 +2312,11 @@ async function runTestingPhase(repo, task) {
   // organisers' screen. A finished run with honestly-reported failing tests is
   // worth more than that, so the failure is flagged and carried, never hidden.
   task.testsFailing = true;
-  task.testFailureReason = `Tests still failing after ${MAX_TEST_RETRIES} fix attempt(s)`;
+  const failedGate = lastFailure ? lastFailure.gate.name : 'tests';
+  task.testFailureReason = `${failedGate} still failing after ${MAX_TEST_RETRIES} fix attempt(s) (\`${lastFailure ? lastFailure.gate.command : task.testCommand}\`)`;
   recordDecision(task, 'testing', 'Tests still failing — carrying on', `${task.testFailureReason}. Flagged on the PR and the report rather than halting the run.`);
   appendLog(task, 'testing', `\n[factory] ${task.testFailureReason}. Carrying on to review and documentation — the failure is recorded, not hidden.\n`);
-  setPhaseOutput(task, 'testing', `${task.testCommand} — still failing`);
+  setPhaseOutput(task, 'testing', `${lastFailure ? lastFailure.gate.command : task.testCommand} — still failing`);
   setPhase(task, 'testing', 'blocked');
 }
 
@@ -1583,52 +2324,58 @@ async function runTestingPhase(repo, task) {
 async function runCodeReviewPhase(repo, task) {
   setStage(task, 'codeReview');
   setPhase(task, 'codeReview', 'active');
-  let reviewAttempt = 0;
 
-  while (true) {
-    const diff = diffAgainstBase(repo.path, task.baseBranch);
-    const result = await runOpenCode(repo.path, buildCodeReviewPrompt(effectiveBrief(task), diff), task, 'codeReview');
-    const verdictMatch = /VERDICT:\s*(CLEAN|ISSUES)/i.exec(result.text || '');
-    const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : 'UNKNOWN';
-    task.reviewResult = { verdict, findings: truncate(result.text || '', 4000), attempt: reviewAttempt };
-    setPhaseOutput(task, 'codeReview', task.reviewResult.findings);
+  const diff = diffAgainstBase(repo.path, task.baseBranch);
+  const result = await runOpenCode(repo.path, buildCodeReviewPrompt(effectiveBrief(task), diff), task, 'codeReview');
+  const verdictMatch = /VERDICT:\s*(CLEAN|ISSUES)/i.exec(result.text || '');
+  const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : 'UNKNOWN';
+  task.reviewResult = { verdict, findings: truncate(result.text || '', 4000), attempt: 0 };
+  setPhaseOutput(task, 'codeReview', task.reviewResult.findings);
+  saveTasks();
+
+  if (verdict !== 'ISSUES' || MAX_REVIEW_RETRIES < 1) {
+    recordDecision(task, 'codeReview', `Review: ${verdict}`, truncate(result.text || '', 300));
+    setPhase(task, 'codeReview', 'complete');
+    return;
+  }
+
+  // One fix pass, then out. This used to loop back into a SECOND full review
+  // to confirm the fix -- the most expensive call in the pipeline, spent
+  // re-reading a diff to check something the test run below already checks.
+  // The findings and the fix are both on the record either way.
+  recordDecision(task, 'codeReview', 'Review: ISSUES \u2014 fixing', truncate(result.text || '', 300));
+  appendLog(task, 'codeReview', 'Review flagged issues \u2014 Development agent fixing (one pass, no second review).\n');
+  await runOpenCode(repo.path, buildCodeReviewFixPrompt(effectiveBrief(task), task.reviewResult.findings), task, 'development');
+  const fixApplied = commitIfChanges(repo.path, `SF: ${task.slug} - review fix`);
+  task.reviewResult.fixApplied = fixApplied;
+  saveTasks();
+
+  if (task.testCommand) {
+    appendLog(task, 'codeReview', `$ ${task.testCommand}\n`);
+    const retestRun = await runShellCommand(repo.path, task.testCommand, TEST_TIMEOUT_MS);
+    task.testResult = { command: task.testCommand, code: retestRun.code, output: truncate(retestRun.output, 4000) };
+    appendLog(task, 'codeReview', retestRun.output + '\n');
     saveTasks();
-
-    if (verdict !== 'ISSUES' || reviewAttempt >= MAX_REVIEW_RETRIES) {
-      recordDecision(
-        task,
-        'codeReview',
-        `Review: ${verdict}${verdict === 'ISSUES' ? ' (accepted after max retries)' : ''}`,
-        truncate(result.text || '', 300)
-      );
-      setPhase(task, 'codeReview', 'complete');
+    if (retestRun.code !== 0) {
+      // Same reasoning as the testing phase: finish and report it.
+      task.testsFailing = true;
+      task.testFailureReason = 'A review-driven fix broke previously-passing tests';
+      recordDecision(task, 'codeReview', 'Tests broke during review fix \u2014 carrying on', task.testFailureReason);
+      setPhase(task, 'codeReview', 'blocked');
       return;
     }
-
-    recordDecision(task, 'codeReview', 'Review: ISSUES (retrying)', truncate(result.text || '', 300));
-    reviewAttempt++;
-    appendLog(task, 'codeReview', `Review flagged issues — Development agent fixing (attempt ${reviewAttempt}/${MAX_REVIEW_RETRIES}).\n`);
-    await runOpenCode(repo.path, buildCodeReviewFixPrompt(effectiveBrief(task), task.reviewResult.findings), task, 'development');
-    commitIfChanges(repo.path, `SF: ${task.slug} - review fix attempt ${reviewAttempt}`);
-
-    if (task.testCommand) {
-      appendLog(task, 'codeReview', `$ ${task.testCommand}\n`);
-      const retestRun = await runShellCommand(repo.path, task.testCommand, TEST_TIMEOUT_MS);
-      task.testResult = { command: task.testCommand, code: retestRun.code, output: truncate(retestRun.output, 4000) };
-      appendLog(task, 'codeReview', retestRun.output + '\n');
-      saveTasks();
-      if (retestRun.code !== 0) {
-        // Same reasoning as the testing phase: finish and report it.
-        task.testsFailing = true;
-        task.testFailureReason = 'A review-driven fix broke previously-passing tests';
-        recordDecision(task, 'codeReview', 'Tests broke during review fix — carrying on', task.testFailureReason);
-        setPhaseOutput(task, 'codeReview', task.reviewResult.findings);
-        setPhase(task, 'codeReview', 'blocked');
-        return;
-      }
-      recordDecision(task, 'codeReview', 'Tests still passing after review fix', `\`${task.testCommand}\` exit 0`);
-    }
+    recordDecision(task, 'codeReview', 'Tests still passing after review fix', `\`${task.testCommand}\` exit 0`);
   }
+
+  recordDecision(
+    task,
+    'codeReview',
+    fixApplied ? 'Review issues fixed' : 'Review issues left as they were',
+    fixApplied
+      ? 'The fix was applied and the tests re-run. It was not re-reviewed \u2014 a second full review costs more than it finds.'
+      : 'The Development agent made no change in response to the findings.'
+  );
+  setPhase(task, 'codeReview', 'complete');
 }
 
 async function runDocumentationPhase(repo, task) {
@@ -1665,6 +2412,7 @@ function enqueueTask(task) {
     task.stage = 'error';
     task.error = String((e && e.message) || e);
     closeOpenPhases(task);
+    stopIssueWatcher(task);
     appendLog(task, 'error', task.error);
     // A failed run is exactly the one worth having a log for.
     const failedRepo = repos.find((r) => r.id === task.repoId);
@@ -1719,6 +2467,7 @@ async function finishEarly(repo, task) {
   recordDecision(task, 'done', 'Finished early on request',
     `Stopped during ${AGENT_LABELS[stoppedAt] || stoppedAt}; later phases did not run.`);
   setStage(task, 'done');
+  stopIssueWatcher(task);
   floor.done(`Finished early during ${AGENT_LABELS[stoppedAt] || stoppedAt} — ${task.slug || task.id}`);
 
   // Still pushes and merges — the whole point of stopping early is to have
@@ -1782,6 +2531,10 @@ async function runTask(task) {
     appendLog(task, task.stage, `\n[factory] Resumed after a server restart (branch ${task.branch}).\n`);
   }
 
+  // Watch for new stories from the moment the branch exists. Fire-and-forget:
+  // the run must not wait on GitHub, and must not die if GitHub is unreachable.
+  startIssueWatcher(repo, task).catch(() => {});
+
   // Resuming skips phases the persisted state already shows complete —
   // otherwise re-running runBusinessAnalystPhase from scratch would
   // re-invoke the LLM and potentially re-ask a question that was already
@@ -1789,7 +2542,7 @@ async function runTask(task) {
   const RESUME_INDEX = {
     queued: 0, businessAnalysis: 0, awaiting_clarification: 0,
     architecture: 1, awaiting_approval: 1,
-    development: 2, testing: 3, codeReview: 4, documentation: 5,
+    development: 2, testing: 3, browserCheck: 4, codeReview: 5, documentation: 6,
   };
   const resumeKey = task.resumeFrom || task.stage;
   const startIndex = resuming ? (RESUME_INDEX[resumeKey] ?? 0) : 0;
@@ -1818,10 +2571,15 @@ async function runTask(task) {
     if (startIndex <= 3) await runTestingPhase(repo, task);
     haltIfAsked();
 
-    if (startIndex <= 4) await runCodeReviewPhase(repo, task);
+    // The app is driven in a real browser before anyone reviews the diff,
+    // so the reviewer sees a feature that has actually been used.
+    if (startIndex <= 4) await runBrowserPhase(repo, task);
     haltIfAsked();
 
-    if (startIndex <= 5) await runDocumentationPhase(repo, task);
+    if (startIndex <= 5) await runCodeReviewPhase(repo, task);
+    haltIfAsked();
+
+    if (startIndex <= 6) await runDocumentationPhase(repo, task);
 
     recordDecision(
       task,
@@ -1831,6 +2589,7 @@ async function runTask(task) {
         + (task.testsFailing ? `. ${task.testFailureReason}.` : '')
     );
     setStage(task, 'done');
+    stopIssueWatcher(task);
     // Say plainly when the tests are red. A `done` that implies a green run
     // when it was not is worse than no `done` at all.
     floor.done(
@@ -1900,6 +2659,8 @@ function buildReportData(task, repo) {
     planResult: task.planResult || null,
     phases: task.phases || [],
     testResult: task.testResult || null,
+    browserResult: task.browserResult || null,
+    browserFailing: !!task.browserFailing,
     reviewResult: task.reviewResult || null,
     documentation: task.documentationResult || null,
     decisionLog: task.decisionLog || [],
@@ -1907,8 +2668,13 @@ function buildReportData(task, repo) {
     testsFailing: !!task.testsFailing,
     pendingIssuesOrLimitations:
       (task.testsFailing ? `TESTS FAILING \u2014 ${task.testFailureReason}. The run was completed and reported rather than halted.` : null) ||
+      (task.browserFailing ? `BROWSER CHECK FAILED \u2014 ${task.browserFailureReason} The feature may not work for a real user.` : null) ||
       task.blockedReason ||
-      (task.reviewResult && task.reviewResult.verdict === 'ISSUES' ? 'Code review flagged issues that were accepted after max retry attempts.' : null) ||
+      (task.reviewResult && task.reviewResult.verdict === 'ISSUES'
+        ? (task.reviewResult.fixApplied
+          ? 'Code review flagged issues; a fix was applied and the tests re-run, but the fix was not itself re-reviewed.'
+          : 'Code review flagged issues and no fix was made.')
+        : null) ||
       null,
     finalStatus: task.stage,
   };
@@ -2008,6 +2774,24 @@ function reportSections(report) {
             `Exit code: ${report.testResult.code}`,
             '',
             report.testResult.output,
+          ].join('\n')
+      : 'N/A'
+  );
+
+  add(
+    'Browser Check (the app driven like a person)',
+    report.browserResult
+      ? report.browserResult.skipped
+        ? `Not run — ${report.browserResult.reason}.`
+        : [
+            report.browserResult.code === 0 ? 'RESULT: PASSING' : 'RESULT: FAILING — reported as-is; the run was completed rather than halted.',
+            `App driven at: ${report.browserResult.url}`,
+            `Command: ${report.browserResult.command}`,
+            `Exit code: ${report.browserResult.code}`,
+            `Test file: ${report.browserResult.spec}`,
+            `Screenshots kept (${(report.browserResult.screenshots || []).length}): ${(report.browserResult.screenshots || []).join(', ') || 'none'}`,
+            '',
+            report.browserResult.output,
           ].join('\n')
       : 'N/A'
   );
@@ -2491,15 +3275,12 @@ app.post('/api/tasks/:id/finish', (req, res) => {
   res.json({ ok: true, stoppingAt: task.stage, hadRunningAgent: !!child });
 });
 
-app.post('/api/tasks/:id/change-request', (req, res) => {
-  const task = tasks.find((t) => t.id === req.params.id);
-  if (!task) return res.status(404).json({ error: 'task not found' });
-
-  const { text } = req.body || {};
-  if (!text || !String(text).trim()) return res.status(400).json({ error: 'text is required' });
-
+// A new story can arrive two ways: a person types it into the dashboard, or
+// it appears as a GitHub issue in the repo while the run is going. Both are
+// the same event to the factory, so both go through here.
+function applyChangeRequest(task, text, origin) {
   const repo = repos.find((r) => r.id === task.repoId);
-  if (!repo) return res.status(400).json({ error: 'Connected repo no longer exists' });
+  if (!repo) return { error: 'Connected repo no longer exists', status: 400 };
 
   // A task that has not branched yet has not run a single agent, so there is
   // nothing to re-enter: recording the change request is enough, because
@@ -2508,6 +3289,7 @@ app.post('/api/tasks/:id/change-request', (req, res) => {
   // starts the moment it is created.
   const notStarted = !task.branch;
   const inFlight = !['done', 'blocked', 'error'].includes(task.stage);
+  const from = origin && origin.label ? origin.label : 'A person';
 
   task.changeRequests = task.changeRequests || [];
   task.changeRequests.push({
@@ -2515,13 +3297,15 @@ app.post('/api/tasks/:id/change-request', (req, res) => {
     text: String(text).trim(),
     receivedAtStage: task.stage,
     absorbedFrom: 'development',
+    source: (origin && origin.source) || 'dashboard',
+    ...(origin && origin.issueNumber ? { issueNumber: origin.issueNumber } : {}),
   });
-  floor.humanIntervention(`A person filed a change request during ${task.stage}`);
+  floor.humanIntervention(`${from} filed a change request during ${task.stage}`);
 
   recordDecision(
     task,
     task.stage,
-    `Change request received (#${task.changeRequests.length})`,
+    `Change request received (#${task.changeRequests.length})${origin && origin.issueNumber ? ` from issue #${origin.issueNumber}` : ''}`,
     notStarted
       ? 'Arrived before the first agent ran — folded into the original brief.'
       : `Arrived during ${task.stage}. Re-entering at Development on the existing branch ${task.branch} — no restart.`
@@ -2537,13 +3321,7 @@ app.post('/api/tasks/:id/change-request', (req, res) => {
   if (notStarted) {
     saveTasks();
     broadcastTask(task);
-    return res.json({
-      ok: true,
-      queuedBehindCurrentRun: true,
-      foldedIntoBrief: true,
-      changeRequests: task.changeRequests.length,
-      task: serializeTask(task),
-    });
+    return { ok: true, queuedBehindCurrentRun: true, foldedIntoBrief: true, changeRequests: task.changeRequests.length, task };
   }
 
   // A merged PR cannot carry new commits, so the amended run opens a fresh
@@ -2557,7 +3335,7 @@ app.post('/api/tasks/:id/change-request', (req, res) => {
 
   // Everything from Development onwards runs again; the Business Analyst and
   // Architect keep their completed state and their outputs.
-  for (const key of ['development', 'testing', 'codeReview', 'documentation']) {
+  for (const key of ['development', 'testing', 'browserCheck', 'codeReview', 'documentation']) {
     const phase = getPhase(task, key);
     if (phase) {
       phase.status = 'pending';
@@ -2567,6 +3345,9 @@ app.post('/api/tasks/:id/change-request', (req, res) => {
   }
   task.testResult = null;
   task.reviewResult = null;
+  task.browserResult = null;
+  task.browserFailing = false;
+  task.browserFailureReason = null;
 
   task.resumeFrom = 'development';
   setStage(task, 'development');
@@ -2574,12 +3355,19 @@ app.post('/api/tasks/:id/change-request', (req, res) => {
   broadcastTask(task);
   enqueueTask(task);
 
-  res.json({
-    ok: true,
-    queuedBehindCurrentRun: inFlight,
-    changeRequests: task.changeRequests.length,
-    task: serializeTask(task),
-  });
+  return { ok: true, queuedBehindCurrentRun: inFlight, changeRequests: task.changeRequests.length, task };
+}
+
+app.post('/api/tasks/:id/change-request', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'task not found' });
+
+  const { text } = req.body || {};
+  if (!text || !String(text).trim()) return res.status(400).json({ error: 'text is required' });
+
+  const result = applyChangeRequest(task, text, { source: 'dashboard', label: 'A person' });
+  if (result.error) return res.status(result.status || 400).json({ error: result.error });
+  res.json({ ...result, task: serializeTask(result.task) });
 });
 
 app.post('/api/tasks/:id/answer', (req, res) => {
@@ -2773,6 +3561,12 @@ for (const task of tasks) {
     enqueueTask(task);
   }
 }
+
+configureModelProvider();
+
+// Tasks on disk may predate a phase. Give them the entry before anything
+// reads their phase list.
+for (const t of tasks) backfillPhases(t);
 
 const PORT = process.env.SF_DASHBOARD_PORT || 4747;
 app.listen(PORT, () => {

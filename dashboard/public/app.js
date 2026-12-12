@@ -290,6 +290,7 @@ const BOARD_COLUMNS = [
   { key: 'architect', label: 'Architect', stages: ['architecture', 'awaiting_approval'] },
   { key: 'development', label: 'Development', stages: ['development'] },
   { key: 'testing', label: 'Testing', stages: ['testing'] },
+  { key: 'browserCheck', label: 'Browser Check', stages: ['browserCheck'] },
   { key: 'codeReview', label: 'Code Review', stages: ['codeReview'] },
   { key: 'documentation', label: 'Documentation', stages: ['documentation'] },
 ];
