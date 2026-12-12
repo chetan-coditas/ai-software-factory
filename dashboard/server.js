@@ -49,7 +49,7 @@ const MAX_MODEL_SWITCHES = 15; // per agent call, so a bad day cannot loop forev
 const modelCooldowns = new Map(); // model id -> epoch ms when it may be used again
 // Prefixed to the prompt after a switch so the new model continues the
 // interrupted work instead of redoing it from scratch.
-const RESUME_NOTE = '[RESUME NOTICE] A previous attempt at this exact task was interrupted part-way because the previous model hit a rate limit. The repository may already contain some of the work. Before doing anything else, run `git status` and `git diff` to see what already exists, keep any correct work, and continue from where it stopped. Do not start over and do not duplicate files.\n\n';
+const RESUME_NOTE = '[RESUME NOTICE] A previous attempt at this exact task was interrupted part-way because the previous model hit a rate limit or the free quota ran out. The repository may already contain some of the work. Before doing anything else, run `git status` and `git diff` to see what already exists, keep any correct work, and continue from where it stopped. Do not start over and do not duplicate files.\n\n';
 const RATE_LIMIT_PATTERNS = [
   /rate-?limited/i,
   /rate limit exceeded/i,
@@ -783,7 +783,30 @@ function modelAvailable(m) {
   return (modelCooldowns.get(m) || 0) <= Date.now();
 }
 
-function runOpenCode(repoPath, prompt, task, phaseKey, attempt = 0) {
+// How often to re-check OpenRouter's free quota while a project waits on the
+// daily cap. Override with SF_QUOTA_POLL_SECONDS.
+const QUOTA_POLL_MS = (Number(process.env.SF_QUOTA_POLL_SECONDS) || 300) * 1000;
+
+// Free requests left today on this OpenRouter key, or null if it cannot be read
+// (network error, no key, or a key without a free-tier counter).
+async function freeQuotaRemaining() {
+  try {
+    const key = process.env.OPENROUTER_API_KEY;
+    if (!key) return null;
+    const res = await fetch('https://openrouter.ai/api/v1/auth/key', {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return null;
+    const j = await res.json();
+    const r = j && j.data && j.data.free_model_daily_requests;
+    return r && typeof r.remaining === 'number' ? r.remaining : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function runOpenCode(repoPath, prompt, task, phaseKey, attempt = 0, resumed = false) {
   return new Promise((resolve, reject) => {
     const configuredModel = agentModels[phaseKey] || DEFAULT_AGENT_MODEL;
     task.phaseModelUsed = task.phaseModelUsed || {};
@@ -791,7 +814,7 @@ function runOpenCode(repoPath, prompt, task, phaseKey, attempt = 0) {
     let model = task.phaseModelUsed[phaseKey] || configuredModel;
     // If the model this agent was using is still cooling down, start on one that isn't.
     if (!modelAvailable(model)) model = chain.find(modelAvailable) || model;
-    const effectivePrompt = attempt > 0 ? RESUME_NOTE + prompt : prompt;
+    const effectivePrompt = (attempt > 0 || resumed) ? RESUME_NOTE + prompt : prompt;
     const child = spawn(OPENCODE_BIN, ['run', '-m', model, '--auto', '--dir', repoPath, effectivePrompt], {
       cwd: repoPath,
       env: buildEnv(),
@@ -833,7 +856,38 @@ function runOpenCode(repoPath, prompt, task, phaseKey, attempt = 0) {
       const combined = out + err;
       const rateLimited = RATE_LIMIT_PATTERNS.some((p) => p.test(combined));
       if (code !== 0 && rateLimited && DAILY_FREE_CAP_PATTERN.test(combined)) {
-        reject(new Error('OpenRouter daily free-model quota is used up. This limit is shared by every :free model, so switching models cannot help. Wait for the daily reset, or add credits at https://openrouter.ai/settings/credits.'));
+        // The cap is shared by every :free model, so switching cannot help.
+        // Pause here, poll the quota, and resume the same phase when it frees up.
+        const label = AGENT_LABELS[phaseKey] || phaseKey;
+        const every = QUOTA_POLL_MS >= 60000 ? `${Math.round(QUOTA_POLL_MS / 60000)} min` : `${Math.round(QUOTA_POLL_MS / 1000)} s`;
+        task.waitingForQuota = { since: Date.now(), checkedAt: null, nextCheckAt: Date.now() + QUOTA_POLL_MS };
+        appendLog(task, task.stage, `\n[factory] ${label}: OpenRouter's daily free-model quota is used up (shared by all free models). Waiting — checking every ${every} and resuming automatically.\n`);
+        saveTasks();
+        broadcastTask(task);
+        (async () => {
+          for (;;) {
+            await new Promise((r) => setTimeout(r, QUOTA_POLL_MS));
+            if (task.finishRequested) {
+              task.waitingForQuota = null;
+              reject(finishNowError(task.stage));
+              return;
+            }
+            const remaining = await freeQuotaRemaining();
+            task.waitingForQuota.checkedAt = Date.now();
+            task.waitingForQuota.nextCheckAt = Date.now() + QUOTA_POLL_MS;
+            if (remaining === null || remaining > 0) break; // unknown: just try
+            appendLog(task, task.stage, `[factory] ${label}: free quota still used up (0 left) — next check in ${every}.\n`);
+            saveTasks();
+            broadcastTask(task);
+          }
+          const waitedMin = Math.round((Date.now() - task.waitingForQuota.since) / 60000);
+          task.waitingForQuota = null;
+          modelCooldowns.clear();
+          appendLog(task, task.stage, `[factory] ${label}: free quota available again after ~${waitedMin} min — resuming.\n`);
+          saveTasks();
+          broadcastTask(task);
+          resolve(runOpenCode(repoPath, prompt, task, phaseKey, attempt, true));
+        })();
         return;
       }
       if (code !== 0 && rateLimited) {
@@ -1360,6 +1414,7 @@ function closeOpenPhases(task) {
 function enqueueTask(task) {
   const prev = repoQueues.get(task.repoId) || Promise.resolve();
   const next = prev.then(() => runTask(task)).catch((e) => {
+    if (task.stage !== 'error') task.failedStage = task.stage; // where Retry re-enters
     task.stage = 'error';
     task.error = String((e && e.message) || e);
     closeOpenPhases(task);
@@ -1441,6 +1496,7 @@ async function runTask(task) {
   // re-run already-complete phases, and re-ask already-answered questions.
   // Detect it and pick up where the persisted state says we left off.
   const resuming = !!task.branch;
+  task.waitingForQuota = null; // a wait never survives a (re)start of the run
 
   if (!resuming) {
     // Always branch from the repo's recorded default branch, not whatever
@@ -1482,7 +1538,8 @@ async function runTask(task) {
   const resumeKey = task.resumeFrom || task.stage;
   const startIndex = resuming ? (RESUME_INDEX[resumeKey] ?? 0) : 0;
   if (task.resumeFrom) {
-    appendLog(task, task.resumeFrom, `\n[factory] Re-entering at ${task.resumeFrom} with ${(task.changeRequests || []).length} change request(s) applied.\n`);
+    const crCount = (task.changeRequests || []).length;
+    appendLog(task, task.resumeFrom, `\n[factory] Re-entering at ${task.resumeFrom}${crCount ? ` with ${crCount} change request(s) applied` : ''}.\n`);
     task.resumeFrom = null;
     saveTasks();
   }
@@ -2132,6 +2189,69 @@ app.post('/api/tasks/:id/change-request', (req, res) => {
     changeRequests: task.changeRequests.length,
     task: serializeTask(task),
   });
+});
+
+// Retry a project that stopped in Error. It continues on the same branch from
+// the phase that failed: phases that completed keep their output, so nothing
+// already paid for (in free-model requests) is redone.
+const RETRY_STAGE_FOR_PHASE = {
+  businessAnalyst: 'businessAnalysis',
+  architect: 'architecture',
+  development: 'development',
+  testing: 'testing',
+  codeReview: 'codeReview',
+  documentation: 'documentation',
+};
+app.post('/api/tasks/:id/retry', (req, res) => {
+  const task = tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'task not found' });
+  if (task.stage !== 'error') {
+    return res.status(400).json({ error: `Only a project in Error can be retried (currently: ${task.stage})` });
+  }
+  const repo = repos.find((r) => r.id === task.repoId);
+  if (!repo) return res.status(400).json({ error: 'Connected repo no longer exists' });
+
+  const previousError = task.error;
+  task.retryCount = (task.retryCount || 0) + 1;
+  task.error = null;
+  task.finishRequested = false;
+  task.phaseModelUsed = {}; // start each agent on its configured model again
+  task.prError = null;
+
+  if (!task.branch) {
+    // Failed before it branched: nothing to continue, so it simply starts over.
+    appendLog(task, 'businessAnalysis', `\n[factory] Retry #${task.retryCount}: the run failed before it started work, so it starts from the beginning.\n`);
+    task.resumeFrom = null;
+    setStage(task, 'queued');
+    enqueueTask(task);
+    return res.json({ ok: true, restartedFrom: 'businessAnalyst', task: serializeTask(task) });
+  }
+
+  // First phase that did not finish is the one to re-run.
+  const failedKey = AGENT_KEYS.find((k) => {
+    const p = getPhase(task, k);
+    return p && p.status !== 'complete' && p.status !== 'skipped';
+  }) || 'documentation';
+  const fromIndex = AGENT_KEYS.indexOf(failedKey);
+  AGENT_KEYS.slice(fromIndex).forEach((k) => {
+    const phase = getPhase(task, k);
+    if (phase) {
+      phase.status = 'pending';
+      phase.startedAt = null;
+      phase.completedAt = null;
+    }
+  });
+  if (fromIndex <= AGENT_KEYS.indexOf('testing')) task.testResult = null;
+  if (fromIndex <= AGENT_KEYS.indexOf('codeReview')) task.reviewResult = null;
+
+  const stageKey = RETRY_STAGE_FOR_PHASE[failedKey];
+  recordDecision(task, stageKey, `Retry #${task.retryCount}`,
+    `Re-entering at ${AGENT_LABELS[failedKey]} on ${task.branch}. Previous error: ${String(previousError || '').replace(/\x1b\[[0-9;]*m/g, '').slice(0, 200)}`);
+  appendLog(task, stageKey, `\n[factory] Retry #${task.retryCount}: continuing at ${AGENT_LABELS[failedKey]} on ${task.branch}.\n`);
+  task.resumeFrom = stageKey;
+  setStage(task, stageKey);
+  enqueueTask(task);
+  res.json({ ok: true, restartedFrom: failedKey, task: serializeTask(task) });
 });
 
 app.post('/api/tasks/:id/answer', (req, res) => {

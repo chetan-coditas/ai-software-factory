@@ -893,6 +893,7 @@ main { width: 100%; padding: 20px 16px; }
 }
 
 .card-finish-btn { width: 100%; margin-top: 8px; padding: 6px 8px; font-size: 11.5px; }
+.card-retry-btn { width: 100%; margin-top: 8px; padding: 6px 8px; font-size: 11.5px; cursor: pointer; }
 
 /* A queued card has nothing running yet, so it stays quiet. */
 .card-queued { opacity: 0.85; border-style: dashed; }

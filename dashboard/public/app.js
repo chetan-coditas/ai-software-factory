@@ -312,10 +312,25 @@ function taskProgress(task) {
   }
 
   const percent = Math.min(100, Math.round(((complete + fraction) / phases.length) * 100));
-  const label = active ? (active.agent || active.name) : statusLabel(task.stage);
+  const label = task.waitingForQuota ? 'Paused: waiting for free quota' : (active ? (active.agent || active.name) : statusLabel(task.stage));
   return { percent, label, known };
 }
 
+
+// Continue a project that stopped in Error from the phase that failed, on its
+// existing branch. The server broadcasts the new stage, so the board updates itself.
+async function retryTask(task, btn) {
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Retrying...';
+  try {
+    await api(`/api/tasks/${task.id}/retry`, { method: 'POST' });
+  } catch (err) {
+    alert(`Retry failed: ${err.message}`);
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
 
 function cardHtml(task, { history = false } = {}) {
   const needsInput = task.stage === 'awaiting_clarification' || task.stage === 'awaiting_approval';
@@ -336,6 +351,7 @@ function cardHtml(task, { history = false } = {}) {
       ${stopped ? `<button class="card-remove" type="button" aria-label="Remove ${escapeHtml(task.slug)}" title="Remove from history">&times;</button>` : ''}
     </div>
     <p class="project-problem">${escapeHtml(excerpt)}</p>
+    ${task.stage === 'error' ? '<button class="card-retry-btn btn-primary btn-sm" type="button">Retry</button>' : ''}
     ${stopped ? '' : `
       <div class="card-progress-line">
         <span class="card-progress-label">${escapeHtml(progress.label)}</span>
@@ -347,6 +363,14 @@ function cardHtml(task, { history = false } = {}) {
   `;
 
   div.onclick = () => openDetail(task.id);
+
+  const cardRetry = div.querySelector('.card-retry-btn');
+  if (cardRetry) {
+    cardRetry.onclick = (e) => {
+      e.stopPropagation();
+      retryTask(task, cardRetry);
+    };
+  }
 
   if (stopped) {
     // A column is ~150px wide, far too narrow for a confirmation laid out
@@ -567,6 +591,10 @@ function renderRunView() {
   const meta = [task.branch || '(no branch yet)'];
   if (task.baseBranch) meta.push(`base ${task.baseBranch}`);
   if (task.modelSwaps) meta.push(`${task.modelSwaps} model swap(s)`);
+  if (task.waitingForQuota) {
+    const next = new Date(task.waitingForQuota.nextCheckAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    meta.push(`PAUSED: free quota used up, next check ${next}, resumes automatically`);
+  }
   $('#run-meta').textContent = meta.join('  ·  ');
 
   // A run that has stopped shows its final duration, not a clock still
@@ -582,7 +610,13 @@ function renderRunView() {
   finishBtn.textContent = 'Finish now';
   finishBtn.onclick = () => openFinishDialog(task);
 
-  $('#run-stream-state').textContent = running ? 'streaming' : 'ended';
+  const retryBtn = $('#run-retry');
+  retryBtn.classList.toggle('hidden', task.stage !== 'error');
+  retryBtn.disabled = false;
+  retryBtn.textContent = 'Retry from failed phase';
+  retryBtn.onclick = () => retryTask(task, retryBtn);
+
+  $('#run-stream-state').textContent = task.waitingForQuota ? 'waiting for quota' : (running ? 'streaming' : 'ended');
   const activePhase = currentActivePhase(task);
   $('#run-model').textContent = (activePhase && activePhase.model) || '';
 
