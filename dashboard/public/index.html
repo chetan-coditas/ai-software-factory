@@ -31,6 +31,17 @@
             <button type="submit" class="btn-primary">Connect</button>
           </form>
           <div id="repo-error" class="error"></div>
+
+          <div class="connect-divider"><span>or clone from a URL</span></div>
+
+          <form id="clone-form" class="inline-form">
+            <input type="text" id="clone-url" placeholder="https://github.com/owner/repo.git" required />
+            <input type="text" id="clone-name" placeholder="nickname (optional)" />
+            <button type="submit" class="btn-secondary" id="clone-submit">Clone &amp; Connect</button>
+          </form>
+          <div id="clone-status" class="hint"></div>
+          <div id="clone-error" class="error"></div>
+
           <ul id="repo-list" class="repo-list"></ul>
         </div>
 

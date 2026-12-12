@@ -844,6 +844,57 @@ $('#task-form').addEventListener('submit', async (e) => {
   }
 });
 
+// ---------- clone from a URL ----------
+
+let cloneInFlight = false;
+
+$('#clone-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const url = $('#clone-url').value.trim();
+  const name = $('#clone-name').value.trim();
+  const btn = $('#clone-submit');
+  const status = $('#clone-status');
+  const err = $('#clone-error');
+
+  err.textContent = '';
+  if (!url) { err.textContent = 'Paste a repository URL first.'; return; }
+
+  btn.disabled = true;
+  btn.textContent = 'Cloning...';
+  cloneInFlight = true;
+  status.textContent = 'Starting clone...';
+
+  try {
+    // No client-side deadline. A big repo on a slow line is not a fault,
+    // and the first version's six-minute cap would have raced the server's
+    // own limit to see which could throw away the download first. The
+    // server stops a clone that goes silent and reports why.
+    const repo = await api('/api/repos/clone', {
+      method: 'POST',
+      body: JSON.stringify({ url, name: name || undefined }),
+    });
+
+    $('#clone-url').value = '';
+    $('#clone-name').value = '';
+    // Say plainly whether a run against this clone will be able to finish.
+    const warn = repo.canPush === false
+      ? ` — read-only (${repo.permission || 'no push access'}), so pushing and PRs will fail`
+      : '';
+    status.textContent = `Cloned to ${repo.path}${warn}`;
+    status.className = repo.canPush === false ? 'hint hint-warn' : 'hint';
+    await loadRepos();
+    setActiveRepo(repo.id);
+    renderBoard();
+  } catch (e2) {
+    status.textContent = '';
+    err.textContent = e2.message;
+  } finally {
+    cloneInFlight = false;
+    btn.disabled = false;
+    btn.textContent = 'Clone & Connect';
+  }
+};
+
 // ---------- project detail ----------
 
 async function openDetail(taskId) {
@@ -1374,6 +1425,14 @@ function connectEvents() {
       state.tasks.delete(data.id);
       if (state.currentView === 'detail' && state.currentTaskId === data.id) showView('dashboard');
       renderBoard();
+    } else if (event === 'clone-progress') {
+      const status = $('#clone-status');
+      if (status && cloneInFlight) {
+        const pct = typeof data.percent === 'number' ? `${data.percent}%` : '';
+        status.textContent = data.phase === 'Done'
+          ? 'Clone finished — connecting...'
+          : `${data.phase} ${pct}${data.detail ? ` · ${data.detail}` : ''}`;
+      }
     } else if (event === 'log') {
       if (state.currentView === 'detail' && state.currentTaskId === data.taskId) {
         const logEl = $('#detail-log');

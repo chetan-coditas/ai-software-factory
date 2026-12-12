@@ -48,6 +48,22 @@ const OPENCODE_TIMEOUT_MS = 5 * 60 * 1000;
 const TEST_TIMEOUT_MS = 2 * 60 * 1000;
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 const GH_TIMEOUT_MS = 60 * 1000;
+// A clone is killed for going QUIET, never for taking a while. The first
+// version capped total wall-clock at five minutes, which killed a healthy
+// 0.6 GB clone mid-download and then deleted everything it had fetched.
+// Size is not a fault; silence is.
+const CLONE_IDLE_TIMEOUT_MS = Number(process.env.CLONE_IDLE_TIMEOUT_MS || 2 * 60 * 1000);
+const CLONE_MAX_MS = Number(process.env.CLONE_MAX_MS || 60 * 60 * 1000);
+
+// A clone URL may carry a token (https://user:token@host/...). It reaches
+// the log, the error message and the stored repo record, so strip the
+// credential at every exit rather than trusting each caller to remember.
+function redactSecrets(text) {
+  return String(text == null ? '' : text)
+    .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1***@')
+    .replace(/(ghp_|gho_|github_pat_)[A-Za-z0-9_]+/g, '$1***')
+    .replace(/(sk-or-v1-)[A-Za-z0-9]+/g, '$1***');
+}
 const MAX_LOG_LINES = 500;
 
 const AGENT_KEYS = ['businessAnalyst', 'architect', 'development', 'testing', 'codeReview', 'documentation'];
@@ -706,6 +722,10 @@ function buildEnv() {
   return {
     ...process.env,
     PATH: `${OPENCODE_BIN_DIR}:${process.env.PATH || ''}`,
+    // git runs with no terminal here. Asked for a password it would wait
+    // for input that can never arrive; this makes it fail and say so.
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ASKPASS: process.env.GIT_ASKPASS || 'echo',
   };
 }
 
@@ -1541,7 +1561,15 @@ function fetchOpenRouterModels() {
 
 const app = express();
 app.use(express.json());
-app.use(express.static(path.join(ROOT, 'public')));
+// This is a local dev tool whose files change under a running browser
+// several times an hour. A stale app.js against fresh index.html has
+// twice looked exactly like a hung dashboard, so nothing here is cached:
+// correctness beats a few saved kilobytes over localhost.
+app.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  next();
+});
+app.use(express.static(path.join(ROOT, 'public'), { etag: false, lastModified: false }));
 
 // Server-side folder browser for the "Browse..." picker in the Connect
 // Repository form. A plain <input type="file" webkitdirectory> can open the
@@ -1597,6 +1625,182 @@ app.post('/api/repos', (req, res) => {
   const repo = { id: crypto.randomUUID(), path: resolved, name: name || path.basename(resolved), connectedAt: Date.now(), defaultBranch };
   repos.push(repo);
   saveRepos();
+  res.json(repo);
+});
+
+// Where clones land. Deliberately outside the factory's own checkout:
+// cloning into it would nest a git repo inside a git repo, and the first
+// `git add -A` would try to swallow it.
+const CLONE_DIR = process.env.SF_CLONE_DIR || path.join(os.homedir(), 'Documents', 'AIPractice');
+
+// A URL arrives from a text box, and `git(...)` in this file runs through a
+// shell, so it must never go near one. Everything below hands git an
+// argument array instead, and `--` stops a URL beginning with "-" from
+// being read as a flag (--upload-pack=... is a remote-code-execution hole).
+function validateCloneUrl(raw) {
+  const url = String(raw || '').trim();
+  if (!url) return { error: 'A repository URL is required.' };
+  if (/[\s\u0000-\u001f]/.test(url)) return { error: 'That URL contains whitespace or control characters.' };
+  if (url.startsWith('-')) return { error: 'That URL is not valid.' };
+
+  const scp = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._\/-]+$/;  // git@host:owner/repo.git
+  if (scp.test(url)) return { url };
+
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (e) {
+    return { error: 'That does not look like a repository URL.' };
+  }
+  if (!['http:', 'https:', 'ssh:', 'git:'].includes(parsed.protocol)) {
+    return { error: `Unsupported URL scheme: ${parsed.protocol.replace(':', '')}` };
+  }
+  return { url };
+}
+
+function folderNameForClone(url, nickname) {
+  const base = nickname || url.replace(/\.git$/, '').split(/[\/:]/).filter(Boolean).pop() || 'repo';
+  const safe = base.replace(/[^A-Za-z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
+  return safe || 'repo';
+}
+
+// git --progress reports what it is doing on stderr, rewriting the line
+// with \r. Pulling the real figures out of that is the difference between
+// "a number going up" and knowing a 0.6 GB clone is 40% fetched.
+function parseCloneProgress(chunk) {
+  const matches = [...chunk.matchAll(/(Receiving objects|Resolving deltas|Compressing objects|Counting objects):\s+(\d+)%([^\r\n]*)/g)];
+  if (!matches.length) return null;
+  const last = matches[matches.length - 1];
+  const detail = last[3].replace(/[()]/g, ' ').replace(/\s*,\s*/g, ', ').replace(/\s+/g, ' ').trim().replace(/^,|,$/g, '').trim();
+  return { phase: last[1], percent: Number(last[2]), detail };
+}
+
+function cloneRepo(url, dest, onProgress) {
+  return new Promise((resolve, reject) => {
+    const args = ['clone', '--progress', '--', url, dest];
+    const child = spawn('git', args, { env: buildEnv() });
+    let out = '';
+    let settled = false;
+
+    let idleTimer = null;
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(idleTimer);
+      clearTimeout(hardTimer);
+      fn(arg);
+    };
+
+    const bumpIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish(reject, new Error(
+          `The clone went silent for ${CLONE_IDLE_TIMEOUT_MS / 1000}s and was stopped. ${redactSecrets(out.slice(-300))}`));
+      }, CLONE_IDLE_TIMEOUT_MS);
+    };
+
+    const hardTimer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(reject, new Error(`The clone ran past ${Math.round(CLONE_MAX_MS / 60000)} minutes and was stopped.`));
+    }, CLONE_MAX_MS);
+
+    const onData = (d) => {
+      const chunk = d.toString();
+      out += chunk;
+      if (out.length > 20000) out = out.slice(-20000);
+      bumpIdle();
+      const p = parseCloneProgress(chunk);
+      if (p && onProgress) onProgress(p);
+    };
+
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    bumpIdle();
+
+    child.on('close', (code) => {
+      if (code === 0) finish(resolve, out);
+      // git prints the useful part last, and the URL may carry a token.
+      else finish(reject, new Error(redactSecrets(out.slice(-600)) || `git clone exited ${code}`));
+    });
+    child.on('error', (e) => finish(reject, e));
+  });
+}
+
+// Whether the factory will actually be able to finish a run against this
+// repo. Cloning something you cannot push to succeeds and then fails at
+// the end of a run, when the work is already done — better to say so now.
+function describePushAccess(repoPath) {
+  try {
+    const out = execSync('gh repo view --json viewerPermission -q .viewerPermission', {
+      cwd: repoPath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      env: buildEnv(), timeout: GH_TIMEOUT_MS,
+    }).trim();
+    return { permission: out, canPush: ['ADMIN', 'MAINTAIN', 'WRITE'].includes(out) };
+  } catch (e) {
+    return { permission: null, canPush: null };
+  }
+}
+
+app.post('/api/repos/clone', async (req, res) => {
+  const { url: rawUrl, name } = req.body || {};
+  const check = validateCloneUrl(rawUrl);
+  if (check.error) return res.status(400).json({ error: check.error });
+
+  const url = check.url;
+  fs.mkdirSync(CLONE_DIR, { recursive: true });
+  const dest = path.join(CLONE_DIR, folderNameForClone(url, name));
+
+  // Never clone over something that is already there. Refusing is the only
+  // safe answer: the directory could be another project, or work in
+  // progress, and git would fail halfway through anyway.
+  if (fs.existsSync(dest)) {
+    const already = repos.find((r) => r.path === dest);
+    if (already) return res.status(409).json({ error: `Already connected as "${already.name}" (${dest}).` });
+    return res.status(409).json({ error: `${dest} already exists. Rename it, or give this clone a different nickname.` });
+  }
+
+  const startedAt = Date.now();
+  try {
+    const safeUrl = redactSecrets(url);
+    console.log(`[clone] start ${safeUrl} -> ${dest}`);
+    broadcast('clone-progress', { url: safeUrl, phase: 'Starting', percent: 0, detail: '' });
+    await cloneRepo(url, dest, (p) => {
+      broadcast('clone-progress', { url: safeUrl, phase: p.phase, percent: p.percent, detail: p.detail });
+    });
+  } catch (e) {
+    // Only ever remove the directory this request created.
+    if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true });
+    const raw = String((e && e.message) || e);
+    const authish = /could not read Username|Authentication failed|terminal prompts disabled|Permission denied \(publickey\)|Repository not found/i.test(raw);
+    const hint = authish
+      ? ' — if this repo is private, the factory has no credential for it. Run `gh auth setup-git` so git can use your GitHub login, then try again.'
+      : '';
+    console.error(`[clone] FAILED ${redactSecrets(url)}: ${raw.slice(0, 300)}`);
+    return res.status(400).json({ error: `Clone failed: ${raw}${hint}` });
+  }
+
+  if (!isGitRepo(dest)) {
+    return res.status(400).json({ error: 'Clone finished but produced no git repository.' });
+  }
+
+  const repo = {
+    id: crypto.randomUUID(),
+    path: dest,
+    name: name || path.basename(dest),
+    connectedAt: Date.now(),
+    defaultBranch: detectDefaultBranch(dest),
+    clonedFrom: redactSecrets(url),
+  };
+
+  console.log(`[clone] done ${redactSecrets(url)} in ${Math.round((Date.now() - startedAt) / 1000)}s`);
+  const access = describePushAccess(dest);
+  repo.canPush = access.canPush;
+  repo.permission = access.permission;
+
+  repos.push(repo);
+  saveRepos();
+  broadcast('clone-progress', { url: redactSecrets(url), phase: 'Done', percent: 100, detail: '' });
   res.json(repo);
 });
 
