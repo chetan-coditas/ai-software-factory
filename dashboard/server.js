@@ -73,6 +73,118 @@ const AGENT_LABELS = {
   documentation: 'Documentation',
 };
 
+// ---------- Factory Floor reporting ----------
+//
+// Tells the organisers' big screen where this factory is. Every call below is
+// fire-and-forget: the reporter swallows its own errors, so nothing in the
+// pipeline has to guard these, and a dead reporting server cannot stop a run.
+
+const { FactoryFloor } = require('./factory-floor');
+const { createUsageReader, parseTestCounts } = require('./usage');
+
+const FACTORY_START = Date.now();
+const floor = new FactoryFloor({ statePath: path.join(DATA_DIR, 'factory-floor.json') });
+// Usage is counted from this process's start, so a restart mid-event does not
+// re-report yesterday's tokens.
+floor.setUsageSource(createUsageReader({ since: FACTORY_START }));
+
+// Before every heartbeat, look at whatever is actually running. With nothing
+// running the last picture stands — which matters after a "done", because
+// reporting "working" again would clear our finish time.
+const LIVE_STAGES = ['queued', 'businessAnalysis', 'awaiting_clarification', 'architecture',
+  'awaiting_approval', 'development', 'testing', 'codeReview', 'documentation'];
+floor.setSnapshotSource(() => {
+  const live = tasks
+    .filter((t) => LIVE_STAGES.includes(t.stage))
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+  if (live) syncFloor(live, false);
+  else floor.update({ agents_active: runningAgents.size });
+});
+
+// Our stage names are the six agents. The server rejects a stage that is not in
+// the list it was given, so these two must stay in step.
+const REPORT_STAGES = AGENT_KEYS.map((k) => AGENT_LABELS[k]);
+
+// A pipeline stage is where the work is; a gate is the same place, waiting.
+const STAGE_TO_AGENT = {
+  queued: 'businessAnalyst',
+  businessAnalysis: 'businessAnalyst',
+  awaiting_clarification: 'businessAnalyst',
+  architecture: 'architect',
+  awaiting_approval: 'architect',
+  development: 'development',
+  testing: 'testing',
+  codeReview: 'codeReview',
+  documentation: 'documentation',
+  done: 'documentation',
+};
+const WAITING_STAGES = ['awaiting_clarification', 'awaiting_approval'];
+
+function reportStatusFor(task) {
+  if (!task) return 'working';
+  if (task.stage === 'done') return 'done';
+  if (task.stage === 'error' || task.stage === 'blocked') return 'blocked';
+  if (WAITING_STAGES.includes(task.stage)) return 'waiting_on_human';
+  return 'working';
+}
+
+function reportNowFor(task) {
+  if (!task) return '';
+  const agentKey = STAGE_TO_AGENT[task.stage];
+  const phase = agentKey && (task.phases || []).find((ph) => ph.key === agentKey || ph.name === agentKey);
+  const label = AGENT_LABELS[agentKey] || task.stage;
+  if (task.stage === 'awaiting_clarification') return `Waiting on an answer — ${task.slug || ''}`.trim();
+  if (task.stage === 'awaiting_approval') return `Waiting on plan approval — ${task.slug || ''}`.trim();
+  if (task.stage === 'done') return `Finished ${task.slug || ''}`.trim();
+  if (task.stage === 'error' || task.stage === 'blocked') {
+    return `Stopped in ${label}: ${task.blockedReason || task.error || 'see the log'}`;
+  }
+  if (phase && phase.output) return `${label}: ${phase.output}`;
+  return `${label} on ${task.slug || task.id || 'a project'}`;
+}
+
+function reportProgressFor(task) {
+  const phases = (task && task.phases) || [];
+  if (!phases.length) return null;
+  const done = phases.filter((ph) => ph.status === 'complete').length;
+  return { done, total: phases.length };
+}
+
+function reportLinksFor(task) {
+  const links = {};
+  if (task && task.prUrl) links.repo = task.prUrl;
+  return links;
+}
+
+// Pushes the current picture into the reporter. `announce` sends it straight
+// away (a stage or status change); otherwise it just updates what the next
+// heartbeat will say.
+function syncFloor(task, announce) {
+  try {
+    if (!task) return;
+    const agentKey = STAGE_TO_AGENT[task.stage];
+    const fields = {
+      status: reportStatusFor(task),
+      now: reportNowFor(task),
+      agents_active: runningAgents.size,
+      links: reportLinksFor(task),
+    };
+    if (agentKey) fields.stage = AGENT_LABELS[agentKey];
+    const progress = reportProgressFor(task);
+    if (progress) fields.progress = progress;
+    if (task.testResult && !task.testResult.skipped) {
+      const counts = parseTestCounts(task.testResult.output);
+      if (counts) fields.tests = counts;
+      else if (Number.isFinite(task.testResult.code)) {
+        // No parseable counts, but an exit code still says pass or fail.
+        fields.tests = task.testResult.code === 0 ? { passed: 1, failed: 0 } : { passed: 0, failed: 1 };
+      }
+    }
+    floor.update(fields);
+    if (announce) floor.heartbeat({ type: 'stage_change' });
+  } catch (e) { /* reporting must never break the pipeline */ }
+}
+
 // ---------- env ----------
 
 function loadEnvFile(file) {
@@ -184,6 +296,8 @@ function setStage(task, stage) {
   task.updatedAt = Date.now();
   saveTasks();
   broadcastTask(task);
+  // "Send an extra message straight away when your stage or status changes."
+  syncFloor(task, true);
 }
 
 // Real progress, not an animation.
@@ -563,6 +677,7 @@ async function pushAndCreatePR(repo, task) {
   try {
     const pr = await createPullRequest(repo.path, task.branch, task.baseBranch, title, body);
     task.prUrl = pr.url;
+    floor.artifact(`Pull request opened for ${task.slug || task.id}`, { repo: pr.url });
     task.prNumber = pr.number;
     task.prStatus = 'open';
     appendLog(task, task.stage, `[factory] PR opened: ${pr.url}\n`);
@@ -1344,6 +1459,7 @@ async function finishEarly(repo, task) {
   recordDecision(task, 'done', 'Finished early on request',
     `Stopped during ${AGENT_LABELS[stoppedAt] || stoppedAt}; later phases did not run.`);
   setStage(task, 'done');
+  floor.done(`Finished early during ${AGENT_LABELS[stoppedAt] || stoppedAt} — ${task.slug || task.id}`);
 
   // Still pushes and merges — the whole point of stopping early is to have
   // something landed, so skipping this would defeat it.
@@ -1455,6 +1571,10 @@ async function runTask(task) {
       `${task.planApproval.round} plan revision(s), ${task.modelSwaps || 0} model swap(s), review verdict: ${task.reviewResult.verdict}`
     );
     setStage(task, 'done');
+    floor.done(
+      `${task.slug || task.id} complete`
+      + (task.testResult && !task.testResult.skipped ? ` — tests exit ${task.testResult.code}` : '')
+    );
 
     // Push, open a PR, and merge it automatically — no human click. A
     // failure here (no remote, gh error, etc.) is logged and surfaced via
@@ -1951,6 +2071,7 @@ app.post('/api/tasks/:id/finish', (req, res) => {
   task.finishRequested = true;
   saveTasks();
   appendLog(task, task.stage, '\n[factory] Finish now requested by a human — stopping the current agent.\n');
+  floor.humanIntervention('A person pressed Finish now');
 
   // Kill the agent so the stop is immediate rather than waiting out its
   // timeout. SIGTERM first; SIGKILL shortly after for anything that ignores
@@ -2002,6 +2123,7 @@ app.post('/api/tasks/:id/change-request', (req, res) => {
     receivedAtStage: task.stage,
     absorbedFrom: 'development',
   });
+  floor.humanIntervention(`A person filed a change request during ${task.stage}`);
 
   recordDecision(
     task,
@@ -2077,6 +2199,7 @@ app.post('/api/tasks/:id/answer', (req, res) => {
   if (!answer) return res.status(400).json({ error: 'answer is required' });
   const resumed = resumeTask(task.id, answer);
   if (!resumed) return res.status(409).json({ error: 'No pending clarification to resume' });
+  floor.humanIntervention('A person answered a clarifying question');
   res.json(serializeTask(task));
 });
 
@@ -2090,6 +2213,7 @@ app.post('/api/tasks/:id/approve', (req, res) => {
   if (typeof approved !== 'boolean') return res.status(400).json({ error: 'approved (boolean) is required' });
   const resumed = resumeTask(task.id, { approved, feedback });
   if (!resumed) return res.status(409).json({ error: 'No pending approval to resume' });
+  floor.humanIntervention(approved ? 'A person approved the plan' : 'A person rejected the plan');
   res.json(serializeTask(task));
 });
 
@@ -2312,4 +2436,18 @@ for (const task of tasks) {
 const PORT = process.env.SF_DASHBOARD_PORT || 4747;
 app.listen(PORT, () => {
   console.log(`SF dashboard running at http://localhost:${PORT}`);
+
+  // "At the start: send your stages." Done once here; after this the reporter
+  // only sends what changed, and a heartbeat a minute regardless.
+  floor.setStages(REPORT_STAGES);
+  floor.start();
 });
+
+// A clean shutdown is the last chance to say something true. Best-effort only:
+// if the reporter cannot reach the server, we still exit.
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    try { floor.stop(); } catch (e) { /* ignore */ }
+    process.exit(0);
+  });
+}
