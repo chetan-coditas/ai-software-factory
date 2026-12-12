@@ -61,6 +61,38 @@ const RATE_LIMIT_PATTERNS = [
   /no endpoints found that support tool use/i,
   /unavailable for free/i,
 ];
+// A model that rejects our credentials is just as unusable as one that is
+// busy, and on the day it is likelier: a shared team token that is wrong,
+// expired or not yet issued kills every run with "invalid or missing team
+// token" while a perfectly good fallback sits unused.
+//
+// These are deliberately narrow. They are only ever tested against the output
+// of a FAILED agent call, but an agent building a login screen will happily
+// print the word "unauthorized" in its own output, so every pattern here has
+// to name a credential rather than just sound like an auth error.
+const AUTH_FAILURE_PATTERNS = [
+  /invalid or missing team token/i,
+  /invalid[^.\n]{0,20}(api[- ]?key|token|credential)/i,
+  /missing[^.\n]{0,20}(api[- ]?key|token|credential)/i,
+  /no api[- ]?key/i,
+  /authentication (failed|error)/i,
+  /unauthenticated/i,
+  // "401" and "unauthorized" on their own are words an agent writes while
+  // building a login screen, so they only count on a line that is itself an
+  // error report. "Added a 401 Unauthorized response to the route" must not
+  // cost us the fallback model.
+  /^[^\n]*\berror\b[^\n]{0,80}\b401\b/im,
+  /^[^\n]*\berror\b[^\n]{0,80}unauthorized/im,
+];
+
+// Why a model could not serve this call, or null if it looks like an ordinary
+// failure that swapping models would not fix.
+function modelUnusableReason(text) {
+  if (RATE_LIMIT_PATTERNS.some((p) => p.test(text))) return 'rate-limited';
+  if (AUTH_FAILURE_PATTERNS.some((p) => p.test(text))) return 'rejected our credentials';
+  return null;
+}
+
 const MAX_TEST_RETRIES = 2;
 const MAX_REVIEW_RETRIES = 1;
 const MAX_CLARIFICATION_ROUNDS = 3;
@@ -1785,16 +1817,31 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
       }
 
       const combined = out + err;
-      const rateLimited = RATE_LIMIT_PATTERNS.some((p) => p.test(combined));
-      if (code !== 0 && rateLimited && model === configuredModel) {
-        appendLog(task, task.stage, `\n[factory] ${AGENT_LABELS[phaseKey] || phaseKey}'s model rate-limited — retrying with fallback ${FALLBACK_MODEL}\n`);
+      const unusable = code !== 0 ? modelUnusableReason(combined) : null;
+      if (unusable && model === configuredModel && FALLBACK_MODEL !== configuredModel) {
+        appendLog(task, task.stage, `\n[factory] ${AGENT_LABELS[phaseKey] || phaseKey}'s model ${unusable} — retrying with fallback ${FALLBACK_MODEL}\n`);
         task.phaseModelUsed[phaseKey] = FALLBACK_MODEL;
         task.modelSwaps = (task.modelSwaps || 0) + 1;
+        task.lastModelSwapReason = `${model} ${unusable}`;
         const phase = getPhase(task, phaseKey);
         if (phase) phase.model = FALLBACK_MODEL;
         saveTasks();
-        finishAgentCallLog(callLog, combined + `\n[rate-limited; retried on ${FALLBACK_MODEL}]`, Date.now() - startedAt);
+        finishAgentCallLog(callLog, combined + `\n[${unusable}; retried on ${FALLBACK_MODEL}]`, Date.now() - startedAt);
         resolve(runOpenCode(repoPath, prompt, task, phaseKey));
+        return;
+      }
+      // Both models are out. This is the one failure an operator can actually
+      // fix in thirty seconds, so say which models were tried and what to set
+      // instead of burying it in the tail of a stack trace.
+      if (unusable) {
+        const triedFallback = model !== configuredModel;
+        const detail = triedFallback
+          ? `Both models failed: ${configuredModel} (${task.lastModelSwapReason ? task.lastModelSwapReason.replace(`${configuredModel} `, '') : 'unusable'}) and the fallback ${FALLBACK_MODEL} (${unusable}).`
+          : `${model} ${unusable}, and no different fallback is configured.`;
+        const fix = 'Set a working model: either the key for the configured provider, or MODEL_BASE_URL / MODEL_API_KEY / MODEL_NAME for any OpenAI-compatible endpoint, then restart the dashboard.';
+        appendLog(task, task.stage, `\n[factory] NO MODEL AVAILABLE. ${detail}\n[factory] ${fix}\n`);
+        finishAgentCallLog(callLog, combined + `\n[no model available: ${detail}]`, Date.now() - startedAt);
+        reject(new Error(`No model available — ${detail} ${fix}`));
         return;
       }
       if (code !== 0) {
