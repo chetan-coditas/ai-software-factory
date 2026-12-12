@@ -48,6 +48,17 @@ const OPENCODE_TIMEOUT_MS = 5 * 60 * 1000;
 const TEST_TIMEOUT_MS = 2 * 60 * 1000;
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 const GH_TIMEOUT_MS = 60 * 1000;
+const CLONE_TIMEOUT_MS = Number(process.env.CLONE_TIMEOUT_MS || 5 * 60 * 1000);
+
+// A clone URL may carry a token (https://user:token@host/...). It reaches
+// the log, the error message and the stored repo record, so strip the
+// credential at every exit rather than trusting each caller to remember.
+function redactSecrets(text) {
+  return String(text == null ? '' : text)
+    .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1***@')
+    .replace(/(ghp_|gho_|github_pat_)[A-Za-z0-9_]+/g, '$1***')
+    .replace(/(sk-or-v1-)[A-Za-z0-9]+/g, '$1***');
+}
 const MAX_LOG_LINES = 500;
 
 const AGENT_KEYS = ['businessAnalyst', 'architect', 'development', 'testing', 'codeReview', 'documentation'];
@@ -1595,6 +1606,111 @@ app.post('/api/repos', (req, res) => {
   if (!isGitRepo(resolved)) return res.status(400).json({ error: `Not a git repo (no .git found): ${resolved}` });
   const defaultBranch = detectDefaultBranch(resolved);
   const repo = { id: crypto.randomUUID(), path: resolved, name: name || path.basename(resolved), connectedAt: Date.now(), defaultBranch };
+  repos.push(repo);
+  saveRepos();
+  res.json(repo);
+});
+
+// Where clones land. Deliberately outside the factory's own checkout:
+// cloning into it would nest a git repo inside a git repo, and the first
+// `git add -A` would try to swallow it.
+const CLONE_DIR = process.env.SF_CLONE_DIR || path.join(os.homedir(), 'sf-workspaces');
+
+// A URL arrives from a text box, and `git(...)` in this file runs through a
+// shell, so it must never go near one. Everything below hands git an
+// argument array instead, and `--` stops a URL beginning with "-" from
+// being read as a flag (--upload-pack=... is a remote-code-execution hole).
+function validateCloneUrl(raw) {
+  const url = String(raw || '').trim();
+  if (!url) return { error: 'A repository URL is required.' };
+  if (/[\s\u0000-\u001f]/.test(url)) return { error: 'That URL contains whitespace or control characters.' };
+  if (url.startsWith('-')) return { error: 'That URL is not valid.' };
+
+  const scp = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._\/-]+$/;  // git@host:owner/repo.git
+  if (scp.test(url)) return { url };
+
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (e) {
+    return { error: 'That does not look like a repository URL.' };
+  }
+  if (!['http:', 'https:', 'ssh:', 'git:'].includes(parsed.protocol)) {
+    return { error: `Unsupported URL scheme: ${parsed.protocol.replace(':', '')}` };
+  }
+  return { url };
+}
+
+function folderNameForClone(url, nickname) {
+  const base = nickname || url.replace(/\.git$/, '').split(/[\/:]/).filter(Boolean).pop() || 'repo';
+  const safe = base.replace(/[^A-Za-z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
+  return safe || 'repo';
+}
+
+function cloneRepo(url, dest) {
+  return new Promise((resolve, reject) => {
+    const args = ['clone', '--progress', '--', url, dest];
+    const child = spawn('git', args, { env: buildEnv() });
+    let out = '';
+    child.stdout.on('data', (d) => (out += d.toString()));
+    child.stderr.on('data', (d) => (out += d.toString()));
+
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`Clone timed out after ${CLONE_TIMEOUT_MS / 1000}s. ${out.slice(-300)}`));
+    }, CLONE_TIMEOUT_MS);
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(out);
+      // git prints the useful part last, and the URL may carry a token.
+      else reject(new Error(redactSecrets(out.slice(-600)) || `git clone exited ${code}`));
+    });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+  });
+}
+
+app.post('/api/repos/clone', async (req, res) => {
+  const { url: rawUrl, name } = req.body || {};
+  const check = validateCloneUrl(rawUrl);
+  if (check.error) return res.status(400).json({ error: check.error });
+
+  const url = check.url;
+  fs.mkdirSync(CLONE_DIR, { recursive: true });
+  const dest = path.join(CLONE_DIR, folderNameForClone(url, name));
+
+  // Never clone over something that is already there. Refusing is the only
+  // safe answer: the directory could be another project, or work in
+  // progress, and git would fail halfway through anyway.
+  if (fs.existsSync(dest)) {
+    const already = repos.find((r) => r.path === dest);
+    if (already) return res.status(409).json({ error: `Already connected as "${already.name}" (${dest}).` });
+    return res.status(409).json({ error: `${dest} already exists. Rename it, or give this clone a different nickname.` });
+  }
+
+  try {
+    await cloneRepo(url, dest);
+  } catch (e) {
+    // Only ever remove the directory this request created.
+    if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true });
+    return res.status(400).json({ error: `Clone failed: ${String((e && e.message) || e)}` });
+  }
+
+  if (!isGitRepo(dest)) {
+    return res.status(400).json({ error: 'Clone finished but produced no git repository.' });
+  }
+
+  const repo = {
+    id: crypto.randomUUID(),
+    path: dest,
+    name: name || path.basename(dest),
+    connectedAt: Date.now(),
+    defaultBranch: detectDefaultBranch(dest),
+    clonedFrom: redactSecrets(url),
+  };
   repos.push(repo);
   saveRepos();
   res.json(repo);

@@ -844,6 +844,53 @@ $('#task-form').addEventListener('submit', async (e) => {
   }
 });
 
+// ---------- clone from a URL ----------
+
+$('#clone-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const url = $('#clone-url').value.trim();
+  const name = $('#clone-name').value.trim();
+  const btn = $('#clone-submit');
+  const status = $('#clone-status');
+  const err = $('#clone-error');
+
+  err.textContent = '';
+  if (!url) { err.textContent = 'Paste a repository URL first.'; return; }
+
+  // A clone of a real repo takes long enough that an unchanged button
+  // reads as a dead click, so say what is happening and for how long.
+  btn.disabled = true;
+  btn.textContent = 'Cloning...';
+  const startedAt = Date.now();
+  const ticker = setInterval(() => {
+    status.textContent = `Cloning ${url} — ${Math.round((Date.now() - startedAt) / 1000)}s`;
+  }, 1000);
+  status.textContent = `Cloning ${url}...`;
+
+  try {
+    // Long enough for a large repo on a slow line; the server gives up at
+    // its own CLONE_TIMEOUT_MS and reports that rather than hanging here.
+    const repo = await apiWithTimeout('/api/repos/clone', {
+      method: 'POST',
+      body: JSON.stringify({ url, name: name || undefined }),
+    }, 6 * 60 * 1000);
+
+    $('#clone-url').value = '';
+    $('#clone-name').value = '';
+    status.textContent = `Cloned to ${repo.path}`;
+    await loadRepos();
+    setActiveRepo(repo.id);
+    renderBoard();
+  } catch (e2) {
+    status.textContent = '';
+    err.textContent = e2.message;
+  } finally {
+    clearInterval(ticker);
+    btn.disabled = false;
+    btn.textContent = 'Clone & Connect';
+  }
+};
+
 // ---------- project detail ----------
 
 async function openDetail(taskId) {
