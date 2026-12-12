@@ -15,23 +15,20 @@ const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
 const AGENTS_FILE = path.join(DATA_DIR, 'agent-models.json');
 const ENV_FILE = path.join(WORKSPACE_ROOT, '.env');
 
-// OpenRouter's free catalog churns constantly; these ids go stale fast.
-// On 2026-12-11 neither of the previous values existed any more:
-// meta/muse-ember-1.1:free had become the (paid) meta/muse-ember, and
-// recursive/flint-v1.1:free had been replaced by flint-v1.0:free, which
-// does not advertise tool-calling and so cannot drive an agent.
-// Both ids below were checked against the live /api/v1/models endpoint on
-// 2026-12-11: free, and listing "tools" in supported_parameters. The
-// fallback was deliberately a different vendor from the primary, until
-// that turned out to be the wrong trade: on 2026-12-11 both free Google
-// models (gemma-4-31b, gemma-4-26b) and liquid/lfm-3 answered
-// "temporarily rate-limited upstream", while both nvidia ones answered
-// normally. A fallback exists for the moment the primary is rate-limited,
-// so a fallback that is itself rate-limited is no fallback at all — a
-// working same-vendor model beats a broken different-vendor one.
-// Re-check https://openrouter.ai/models?max_price=0 if calls start failing;
-// per-agent overrides can also be set from the dashboard's Settings page.
-const DEFAULT_AGENT_MODEL = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
+// Default model as of 2026-12-12: the buildathon's own dedicated endpoint
+// (qwen3-coder-next via tokens.therixai.com), registered as a custom
+// "therixai" provider in opencode's global config
+// (~/.config/opencode/opencode.jsonc) with THERIXAI_API_KEY supplying the
+// team token. Shared across all teams on two GPUs for the event window
+// only — not a general-purpose default outside the buildathon.
+// Fallback stays on the previous OpenRouter default: if the shared
+// buildathon GPUs are briefly down, a rate-limited/busy response swaps the
+// phase to a working OpenRouter free model rather than stalling the run.
+// (OpenRouter's free catalog churns constantly; re-check
+// https://openrouter.ai/models?max_price=0 if the fallback itself starts
+// failing. Per-agent overrides can also be set from the dashboard's
+// Settings page.)
+const DEFAULT_AGENT_MODEL = 'therixai/qwen3-coder-next';
 // Free models only, tried in order when the current one is rate-limited. Each
 // must be free and list "tools" in supported_parameters (checked 2026-12-12).
 const FALLBACK_MODELS = [
@@ -147,8 +144,11 @@ console.log(
     : `New projects default to Interactive — human gates active, each timing out after ${Math.round(HUMAN_GATE_TIMEOUT_MS / 60000)} min.`
 );
 
+if (!process.env.THERIXAI_API_KEY) {
+  console.warn('WARNING: THERIXAI_API_KEY not set (checked env and ' + ENV_FILE + '). The default model (therixai/qwen3-coder-next) calls will fail.');
+}
 if (!process.env.OPENROUTER_API_KEY) {
-  console.warn('WARNING: OPENROUTER_API_KEY not set (checked env and ' + ENV_FILE + '). opencode calls will fail.');
+  console.warn('WARNING: OPENROUTER_API_KEY not set (checked env and ' + ENV_FILE + '). The fallback model will fail too if the default one is ever rate-limited.');
 }
 
 // ---------- persistence ----------
@@ -859,6 +859,19 @@ function runOpenCode(repoPath, prompt, task, phaseKey, attempt = 0, resumed = fa
         // The cap is shared by every :free model, so switching cannot help.
         // Pause here, poll the quota, and resume the same phase when it frees up.
         const label = AGENT_LABELS[phaseKey] || phaseKey;
+        // The OpenRouter daily cap does not apply to other providers (e.g. the
+        // buildathon endpoint), so if one is in the chain, use it instead of waiting.
+        const otherProvider = chain.find((m) => !m.startsWith('openrouter/') && m !== model && modelAvailable(m));
+        if (otherProvider && attempt < MAX_MODEL_SWITCHES) {
+          appendLog(task, task.stage, `\n[factory] ${label}: OpenRouter's free quota is used up — switching to ${otherProvider} and resuming where it left off.\n`);
+          task.phaseModelUsed[phaseKey] = otherProvider;
+          task.modelSwaps = (task.modelSwaps || 0) + 1;
+          const ph = getPhase(task, phaseKey);
+          if (ph) ph.model = otherProvider;
+          saveTasks();
+          resolve(runOpenCode(repoPath, prompt, task, phaseKey, attempt + 1));
+          return;
+        }
         const every = QUOTA_POLL_MS >= 60000 ? `${Math.round(QUOTA_POLL_MS / 60000)} min` : `${Math.round(QUOTA_POLL_MS / 1000)} s`;
         task.waitingForQuota = { since: Date.now(), checkedAt: null, nextCheckAt: Date.now() + QUOTA_POLL_MS };
         appendLog(task, task.stage, `\n[factory] ${label}: OpenRouter's daily free-model quota is used up (shared by all free models). Waiting — checking every ${every} and resuming automatically.\n`);
@@ -2445,9 +2458,20 @@ app.post('/api/tasks/:id/merge', async (req, res) => {
   }
 });
 
+// The buildathon's own model isn't in OpenRouter's catalog, so without this
+// the Settings dropdown has no matching <option> for the configured
+// default — it silently shows the first OpenRouter entry instead, and a
+// stray Save there would overwrite the real value with that wrong one.
+const THERIXAI_MODEL_ENTRY = {
+  id: 'therixai/qwen3-coder-next',
+  name: 'Qwen3 Coder Next (buildathon)',
+  free: true,
+  pricing: null,
+};
+
 app.get('/api/models', async (req, res) => {
   const models = await fetchOpenRouterModels();
-  res.json(models);
+  res.json([THERIXAI_MODEL_ENTRY, ...models]);
 });
 
 app.get('/api/agent-config', (req, res) => {
