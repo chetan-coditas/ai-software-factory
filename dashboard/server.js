@@ -48,7 +48,12 @@ const OPENCODE_TIMEOUT_MS = 5 * 60 * 1000;
 const TEST_TIMEOUT_MS = 2 * 60 * 1000;
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 const GH_TIMEOUT_MS = 60 * 1000;
-const CLONE_TIMEOUT_MS = Number(process.env.CLONE_TIMEOUT_MS || 5 * 60 * 1000);
+// A clone is killed for going QUIET, never for taking a while. The first
+// version capped total wall-clock at five minutes, which killed a healthy
+// 0.6 GB clone mid-download and then deleted everything it had fetched.
+// Size is not a fault; silence is.
+const CLONE_IDLE_TIMEOUT_MS = Number(process.env.CLONE_IDLE_TIMEOUT_MS || 2 * 60 * 1000);
+const CLONE_MAX_MS = Number(process.env.CLONE_MAX_MS || 60 * 60 * 1000);
 
 // A clone URL may carry a token (https://user:token@host/...). It reaches
 // the log, the error message and the stored repo record, so strip the
@@ -1614,7 +1619,7 @@ app.post('/api/repos', (req, res) => {
 // Where clones land. Deliberately outside the factory's own checkout:
 // cloning into it would nest a git repo inside a git repo, and the first
 // `git add -A` would try to swallow it.
-const CLONE_DIR = process.env.SF_CLONE_DIR || path.join(os.homedir(), 'sf-workspaces');
+const CLONE_DIR = process.env.SF_CLONE_DIR || path.join(os.homedir(), 'Documents', 'AIPractice');
 
 // A URL arrives from a text box, and `git(...)` in this file runs through a
 // shell, so it must never go near one. Everything below hands git an
@@ -1647,30 +1652,82 @@ function folderNameForClone(url, nickname) {
   return safe || 'repo';
 }
 
-function cloneRepo(url, dest) {
+// git --progress reports what it is doing on stderr, rewriting the line
+// with \r. Pulling the real figures out of that is the difference between
+// "a number going up" and knowing a 0.6 GB clone is 40% fetched.
+function parseCloneProgress(chunk) {
+  const matches = [...chunk.matchAll(/(Receiving objects|Resolving deltas|Compressing objects|Counting objects):\s+(\d+)%([^\r\n]*)/g)];
+  if (!matches.length) return null;
+  const last = matches[matches.length - 1];
+  const detail = last[3].replace(/[()]/g, ' ').replace(/\s*,\s*/g, ', ').replace(/\s+/g, ' ').trim().replace(/^,|,$/g, '').trim();
+  return { phase: last[1], percent: Number(last[2]), detail };
+}
+
+function cloneRepo(url, dest, onProgress) {
   return new Promise((resolve, reject) => {
     const args = ['clone', '--progress', '--', url, dest];
     const child = spawn('git', args, { env: buildEnv() });
     let out = '';
-    child.stdout.on('data', (d) => (out += d.toString()));
-    child.stderr.on('data', (d) => (out += d.toString()));
+    let settled = false;
 
-    const timer = setTimeout(() => {
+    let idleTimer = null;
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(idleTimer);
+      clearTimeout(hardTimer);
+      fn(arg);
+    };
+
+    const bumpIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish(reject, new Error(
+          `The clone went silent for ${CLONE_IDLE_TIMEOUT_MS / 1000}s and was stopped. ${redactSecrets(out.slice(-300))}`));
+      }, CLONE_IDLE_TIMEOUT_MS);
+    };
+
+    const hardTimer = setTimeout(() => {
       child.kill('SIGKILL');
-      reject(new Error(`Clone timed out after ${CLONE_TIMEOUT_MS / 1000}s. ${out.slice(-300)}`));
-    }, CLONE_TIMEOUT_MS);
+      finish(reject, new Error(`The clone ran past ${Math.round(CLONE_MAX_MS / 60000)} minutes and was stopped.`));
+    }, CLONE_MAX_MS);
+
+    const onData = (d) => {
+      const chunk = d.toString();
+      out += chunk;
+      if (out.length > 20000) out = out.slice(-20000);
+      bumpIdle();
+      const p = parseCloneProgress(chunk);
+      if (p && onProgress) onProgress(p);
+    };
+
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    bumpIdle();
 
     child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve(out);
+      if (code === 0) finish(resolve, out);
       // git prints the useful part last, and the URL may carry a token.
-      else reject(new Error(redactSecrets(out.slice(-600)) || `git clone exited ${code}`));
+      else finish(reject, new Error(redactSecrets(out.slice(-600)) || `git clone exited ${code}`));
     });
-    child.on('error', (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
+    child.on('error', (e) => finish(reject, e));
   });
+}
+
+// Whether the factory will actually be able to finish a run against this
+// repo. Cloning something you cannot push to succeeds and then fails at
+// the end of a run, when the work is already done — better to say so now.
+function describePushAccess(repoPath) {
+  try {
+    const out = execSync('gh repo view --json viewerPermission -q .viewerPermission', {
+      cwd: repoPath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      env: buildEnv(), timeout: GH_TIMEOUT_MS,
+    }).trim();
+    return { permission: out, canPush: ['ADMIN', 'MAINTAIN', 'WRITE'].includes(out) };
+  } catch (e) {
+    return { permission: null, canPush: null };
+  }
 }
 
 app.post('/api/repos/clone', async (req, res) => {
@@ -1692,7 +1749,11 @@ app.post('/api/repos/clone', async (req, res) => {
   }
 
   try {
-    await cloneRepo(url, dest);
+    const safeUrl = redactSecrets(url);
+    broadcast('clone-progress', { url: safeUrl, phase: 'Starting', percent: 0, detail: '' });
+    await cloneRepo(url, dest, (p) => {
+      broadcast('clone-progress', { url: safeUrl, phase: p.phase, percent: p.percent, detail: p.detail });
+    });
   } catch (e) {
     // Only ever remove the directory this request created.
     if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true });
@@ -1711,8 +1772,14 @@ app.post('/api/repos/clone', async (req, res) => {
     defaultBranch: detectDefaultBranch(dest),
     clonedFrom: redactSecrets(url),
   };
+
+  const access = describePushAccess(dest);
+  repo.canPush = access.canPush;
+  repo.permission = access.permission;
+
   repos.push(repo);
   saveRepos();
+  broadcast('clone-progress', { url: redactSecrets(url), phase: 'Done', percent: 100, detail: '' });
   res.json(repo);
 });
 

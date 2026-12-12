@@ -948,3 +948,5 @@ main { width: 100%; padding: 20px 16px; }
 
 #clone-status { display: block; margin-top: 6px; overflow-wrap: anywhere; }
 #clone-form input[type="text"]:first-child { flex: 2 1 220px; }
+
+.hint-warn { color: #92400e; font-weight: 500; }

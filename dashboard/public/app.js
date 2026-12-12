@@ -846,6 +846,8 @@ $('#task-form').addEventListener('submit', async (e) => {
 
 // ---------- clone from a URL ----------
 
+let cloneInFlight = false;
+
 $('#clone-form').onsubmit = async (e) => {
   e.preventDefault();
   const url = $('#clone-url').value.trim();
@@ -857,27 +859,29 @@ $('#clone-form').onsubmit = async (e) => {
   err.textContent = '';
   if (!url) { err.textContent = 'Paste a repository URL first.'; return; }
 
-  // A clone of a real repo takes long enough that an unchanged button
-  // reads as a dead click, so say what is happening and for how long.
   btn.disabled = true;
   btn.textContent = 'Cloning...';
-  const startedAt = Date.now();
-  const ticker = setInterval(() => {
-    status.textContent = `Cloning ${url} — ${Math.round((Date.now() - startedAt) / 1000)}s`;
-  }, 1000);
-  status.textContent = `Cloning ${url}...`;
+  cloneInFlight = true;
+  status.textContent = 'Starting clone...';
 
   try {
-    // Long enough for a large repo on a slow line; the server gives up at
-    // its own CLONE_TIMEOUT_MS and reports that rather than hanging here.
-    const repo = await apiWithTimeout('/api/repos/clone', {
+    // No client-side deadline. A big repo on a slow line is not a fault,
+    // and the first version's six-minute cap would have raced the server's
+    // own limit to see which could throw away the download first. The
+    // server stops a clone that goes silent and reports why.
+    const repo = await api('/api/repos/clone', {
       method: 'POST',
       body: JSON.stringify({ url, name: name || undefined }),
-    }, 6 * 60 * 1000);
+    });
 
     $('#clone-url').value = '';
     $('#clone-name').value = '';
-    status.textContent = `Cloned to ${repo.path}`;
+    // Say plainly whether a run against this clone will be able to finish.
+    const warn = repo.canPush === false
+      ? ` — read-only (${repo.permission || 'no push access'}), so pushing and PRs will fail`
+      : '';
+    status.textContent = `Cloned to ${repo.path}${warn}`;
+    status.className = repo.canPush === false ? 'hint hint-warn' : 'hint';
     await loadRepos();
     setActiveRepo(repo.id);
     renderBoard();
@@ -885,7 +889,7 @@ $('#clone-form').onsubmit = async (e) => {
     status.textContent = '';
     err.textContent = e2.message;
   } finally {
-    clearInterval(ticker);
+    cloneInFlight = false;
     btn.disabled = false;
     btn.textContent = 'Clone & Connect';
   }
@@ -1421,6 +1425,14 @@ function connectEvents() {
       state.tasks.delete(data.id);
       if (state.currentView === 'detail' && state.currentTaskId === data.id) showView('dashboard');
       renderBoard();
+    } else if (event === 'clone-progress') {
+      const status = $('#clone-status');
+      if (status && cloneInFlight) {
+        const pct = typeof data.percent === 'number' ? `${data.percent}%` : '';
+        status.textContent = data.phase === 'Done'
+          ? 'Clone finished — connecting...'
+          : `${data.phase} ${pct}${data.detail ? ` · ${data.detail}` : ''}`;
+      }
     } else if (event === 'log') {
       if (state.currentView === 'detail' && state.currentTaskId === data.taskId) {
         const logEl = $('#detail-log');
