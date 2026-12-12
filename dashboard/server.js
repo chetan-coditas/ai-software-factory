@@ -32,7 +32,24 @@ const ENV_FILE = path.join(WORKSPACE_ROOT, '.env');
 // Re-check https://openrouter.ai/models?max_price=0 if calls start failing;
 // per-agent overrides can also be set from the dashboard's Settings page.
 const DEFAULT_AGENT_MODEL = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
-const FALLBACK_MODEL = 'openrouter/nvidia/nemotron-3.5-lightning:free';
+// Free models only, tried in order when the current one is rate-limited. Each
+// must be free and list "tools" in supported_parameters (checked 2026-12-12).
+const FALLBACK_MODELS = [
+  'openrouter/nvidia/nemotron-3.5-lightning:free',
+  'openrouter/meta/muse-ember-1.1:free',
+  'openrouter/recursive/flint-v1.1:free',
+];
+// OpenRouter's daily cap counts ALL :free models together, so when this is the
+// error, trying another free model cannot help and only burns more requests.
+const DAILY_FREE_CAP_PATTERN = /free-models-per-day/i;
+// A model that just hit a limit is skipped for this long, then becomes eligible
+// again — per-minute limits recover, so no model is banned for the whole run.
+const MODEL_COOLDOWN_MS = 2 * 60 * 1000;
+const MAX_MODEL_SWITCHES = 15; // per agent call, so a bad day cannot loop forever
+const modelCooldowns = new Map(); // model id -> epoch ms when it may be used again
+// Prefixed to the prompt after a switch so the new model continues the
+// interrupted work instead of redoing it from scratch.
+const RESUME_NOTE = '[RESUME NOTICE] A previous attempt at this exact task was interrupted part-way because the previous model hit a rate limit. The repository may already contain some of the work. Before doing anything else, run `git status` and `git diff` to see what already exists, keep any correct work, and continue from where it stopped. Do not start over and do not duplicate files.\n\n';
 const RATE_LIMIT_PATTERNS = [
   /rate-?limited/i,
   /rate limit exceeded/i,
@@ -762,12 +779,20 @@ function finishNowError(stage) {
   return e;
 }
 
-function runOpenCode(repoPath, prompt, task, phaseKey) {
+function modelAvailable(m) {
+  return (modelCooldowns.get(m) || 0) <= Date.now();
+}
+
+function runOpenCode(repoPath, prompt, task, phaseKey, attempt = 0) {
   return new Promise((resolve, reject) => {
     const configuredModel = agentModels[phaseKey] || DEFAULT_AGENT_MODEL;
     task.phaseModelUsed = task.phaseModelUsed || {};
-    const model = task.phaseModelUsed[phaseKey] || configuredModel;
-    const child = spawn(OPENCODE_BIN, ['run', '-m', model, '--auto', '--dir', repoPath, prompt], {
+    const chain = [...new Set([configuredModel, ...FALLBACK_MODELS])];
+    let model = task.phaseModelUsed[phaseKey] || configuredModel;
+    // If the model this agent was using is still cooling down, start on one that isn't.
+    if (!modelAvailable(model)) model = chain.find(modelAvailable) || model;
+    const effectivePrompt = attempt > 0 ? RESUME_NOTE + prompt : prompt;
+    const child = spawn(OPENCODE_BIN, ['run', '-m', model, '--auto', '--dir', repoPath, effectivePrompt], {
       cwd: repoPath,
       env: buildEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -807,14 +832,43 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
 
       const combined = out + err;
       const rateLimited = RATE_LIMIT_PATTERNS.some((p) => p.test(combined));
-      if (code !== 0 && rateLimited && model === configuredModel) {
-        appendLog(task, task.stage, `\n[factory] ${AGENT_LABELS[phaseKey] || phaseKey}'s model rate-limited — retrying with fallback ${FALLBACK_MODEL}\n`);
-        task.phaseModelUsed[phaseKey] = FALLBACK_MODEL;
-        task.modelSwaps = (task.modelSwaps || 0) + 1;
-        const phase = getPhase(task, phaseKey);
-        if (phase) phase.model = FALLBACK_MODEL;
-        saveTasks();
-        resolve(runOpenCode(repoPath, prompt, task, phaseKey));
+      if (code !== 0 && rateLimited && DAILY_FREE_CAP_PATTERN.test(combined)) {
+        reject(new Error('OpenRouter daily free-model quota is used up. This limit is shared by every :free model, so switching models cannot help. Wait for the daily reset, or add credits at https://openrouter.ai/settings/credits.'));
+        return;
+      }
+      if (code !== 0 && rateLimited) {
+        const label = AGENT_LABELS[phaseKey] || phaseKey;
+        modelCooldowns.set(model, Date.now() + MODEL_COOLDOWN_MS);
+        if (attempt >= MAX_MODEL_SWITCHES) {
+          reject(new Error(`${label} kept hitting free-model rate limits after ${attempt} model switches. Try again later.`));
+          return;
+        }
+        // Next free model that isn't cooling down, preferring the one after this
+        // in the chain so a sticky model doesn't get retried straight away.
+        const after = chain.slice(chain.indexOf(model) + 1).concat(chain.slice(0, chain.indexOf(model)));
+        let next = after.find(modelAvailable);
+        let waitMs = 0;
+        if (!next) {
+          // Every free model is cooling down: wait for the soonest, then resume.
+          next = chain.slice().sort((a, b) => (modelCooldowns.get(a) || 0) - (modelCooldowns.get(b) || 0))[0];
+          waitMs = Math.max(0, (modelCooldowns.get(next) || 0) - Date.now());
+        }
+        const go = () => {
+          if (task.finishRequested) { reject(finishNowError(task.stage)); return; }
+          appendLog(task, task.stage, `\n[factory] ${label}: switched ${model} -> ${next} (free). Resuming where it left off.\n`);
+          task.phaseModelUsed[phaseKey] = next;
+          task.modelSwaps = (task.modelSwaps || 0) + 1;
+          const phase = getPhase(task, phaseKey);
+          if (phase) phase.model = next;
+          saveTasks();
+          resolve(runOpenCode(repoPath, prompt, task, phaseKey, attempt + 1));
+        };
+        if (waitMs > 0) {
+          appendLog(task, task.stage, `\n[factory] ${label}: all free models are rate-limited — waiting ${Math.ceil(waitMs / 1000)}s, then resuming on ${next}.\n`);
+          setTimeout(go, waitMs);
+        } else {
+          go();
+        }
         return;
       }
       if (timedOut) {
