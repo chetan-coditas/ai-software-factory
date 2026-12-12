@@ -41,7 +41,12 @@ const MAX_TEST_RETRIES = 2;
 const MAX_REVIEW_RETRIES = 1;
 const MAX_CLARIFICATION_ROUNDS = 3;
 const MAX_PLAN_REVISIONS = 3;
-const OPENCODE_TIMEOUT_MS = 5 * 60 * 1000;
+// The ceiling on ONE agent call, not on a whole run: each phase gets its own.
+// Five minutes killed a Development phase with 8 of its 11 steps done, because
+// that phase writes a whole feature in a single call. Thirty is a ceiling
+// nothing reaches unless it genuinely needs to — lower it with
+// OPENCODE_TIMEOUT_MINUTES if an agent is wedged and you want it to fail fast.
+const OPENCODE_TIMEOUT_MS = (Number(process.env.OPENCODE_TIMEOUT_MINUTES) || 30) * 60 * 1000;
 const TEST_TIMEOUT_MS = 2 * 60 * 1000;
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 const GH_TIMEOUT_MS = 60 * 1000;
@@ -881,7 +886,8 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
     });
     let out = '';
     let err = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), OPENCODE_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, OPENCODE_TIMEOUT_MS);
     runningAgents.set(task.id, child);
 
     child.stdout.on('data', (d) => {
@@ -908,6 +914,16 @@ function runOpenCode(repoPath, prompt, task, phaseKey) {
       // red Error card, which is the opposite of what was asked for.
       if (task.finishRequested) {
         reject(finishNowError(task.stage));
+        return;
+      }
+
+      // A SIGKILL arrives as an ordinary non-zero exit, so without this the log
+      // just stops at a round number and a timeout is indistinguishable from
+      // the agent failing on its own.
+      if (timedOut) {
+        const mins = OPENCODE_TIMEOUT_MS / 60000;
+        appendLog(task, task.stage, `\n[factory] ${AGENT_LABELS[phaseKey] || phaseKey} hit the ${mins}-minute limit and was stopped.\n`);
+        reject(new Error(`opencode timed out after ${mins} minutes (raise it with OPENCODE_TIMEOUT_MINUTES)`));
         return;
       }
 
@@ -1414,6 +1430,9 @@ function enqueueTask(task) {
     appendLog(task, 'error', task.error);
     saveTasks();
     broadcastTask(task);
+    // Not setStage(), so the reporter has to be told here: a dead run must
+    // stop telling the organisers' screen that it is still working.
+    syncFloor(task, true);
   });
   repoQueues.set(task.repoId, next);
 }
@@ -1480,6 +1499,9 @@ async function runTask(task) {
     task.error = 'Connected repo no longer exists';
     saveTasks();
     broadcastTask(task);
+    // Not setStage(), so the reporter has to be told here: a dead run must
+    // stop telling the organisers' screen that it is still working.
+    syncFloor(task, true);
     return;
   }
 
