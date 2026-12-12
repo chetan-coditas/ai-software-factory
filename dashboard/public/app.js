@@ -1388,48 +1388,16 @@ function renderReport(report, taskId) {
   const container = $('#report-content');
   container.innerHTML = '';
 
-  function section(title, bodyText) {
+  // The server builds the section list, so this view and the PDF can never
+  // again show a different set of sections.
+  for (const section of report.sections || []) {
     const div = document.createElement('div');
     div.className = 'report-section';
-    div.innerHTML = `<h3>${escapeHtml(title)}</h3><div class="report-body"></div>`;
-    div.querySelector('.report-body').textContent = bodyText || '(none)';
+    div.innerHTML = '<h3></h3><div class="report-body"></div>';
+    div.querySelector('h3').textContent = section.title;
+    div.querySelector('.report-body').textContent = section.body || '(none)';
     container.appendChild(div);
   }
-
-  section(
-    '1. Project Overview',
-    `Repository: ${report.projectOverview.repo || 'N/A'}\nStatus: ${report.projectOverview.status}\nRun mode: ${report.projectOverview.handsOff ? 'Hands-Off (fully autonomous)' : 'Interactive (human clarifications/approval)'}`
-  );
-  section('2. Original Requirements', report.projectOverview.problemStatement);
-
-  const clarText = report.clarifications.length
-    ? report.clarifications.map((c, i) => `Q${i + 1}: ${c.question}\nA${i + 1}: ${c.answer}`).join('\n\n')
-    : 'No clarifying questions were needed.';
-  section('3. Clarifications & Decisions (Plan Mode)', clarText);
-
-  section('4. Execution Plan', report.planApproval ? `Approval status: ${report.planApproval.status} (${report.planApproval.round} revision round(s))` : 'N/A');
-
-  const phasesText = report.phases.map((p) => `${p.agent} — ${p.status}${p.model ? ` — model: ${p.model}` : ''}`).join('\n');
-  section('5. Phase Details', phasesText);
-
-  section('6. Architecture & Technical Decisions', report.planApproval ? report.planApproval.architectureDoc : 'N/A');
-
-  const devPhase = report.phases.find((p) => p.name === 'development');
-  section('7. Development Summary', devPhase ? devPhase.output : 'N/A');
-
-  section(
-    '8. Testing Performed & Results',
-    report.testResult
-      ? report.testResult.skipped
-        ? 'Skipped — no test command detected.'
-        : `Command: ${report.testResult.command}\nExit code: ${report.testResult.code}\n\n${report.testResult.output}`
-      : 'N/A'
-  );
-
-  section('9. Code Review Findings & Resolutions', report.reviewResult ? `Verdict: ${report.reviewResult.verdict}\n\n${report.reviewResult.findings}` : 'N/A');
-  section('10. Documentation Summary', report.documentation || 'N/A');
-  section('11. Pending Issues / Limitations', report.pendingIssuesOrLimitations || 'None identified.');
-  section('12. Final Completion Status', `${report.finalStatus}${report.pr.url ? ` — PR: ${report.pr.url} (${report.pr.status})` : ''}`);
 }
 
 // ---------- live updates (SSE) ----------
