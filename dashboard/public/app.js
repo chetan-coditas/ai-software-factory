@@ -58,6 +58,17 @@ function showView(view) {
   for (const link of document.querySelectorAll('.nav-link')) {
     link.classList.toggle('active', link.dataset.view === view);
   }
+
+  // Live updates keep arriving while another view is open, but they only ever
+  // redrew the view that was showing — so coming back here revealed whatever
+  // the board looked like when you left it, until a manual refresh. The data
+  // in state is already current; it is the DOM that is behind.
+  if (view === 'dashboard') {
+    renderBoard();
+  } else if (view === 'detail' && state.currentTaskId) {
+    const task = state.tasks.get(state.currentTaskId);
+    if (task) renderDetail(task);
+  }
 }
 
 document.querySelectorAll('.nav-link').forEach((link) => {
