@@ -94,7 +94,7 @@ function loadEnvFile(file) {
 loadEnvFile(ENV_FILE);
 
 // Declared after loadEnvFile so OPENCODE_BIN_DIR can be set in .env.
-const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || '/Users/coditas/.opencode/bin';
+const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || path.join(os.homedir(), '.opencode', 'bin');
 
 // AUTONOMOUS mode removes every human gate: the Business Analyst commits to
 // documented assumptions instead of asking, and the Architect's plan is
@@ -1613,7 +1613,19 @@ app.get('/api/browse', (req, res) => {
   });
 });
 
-app.get('/api/repos', (req, res) => res.json(repos));
+// An absolute path shown on screen carries the account name of whoever is
+// running this. Collapse the home directory to ~ on the way out: the path
+// stays readable and stops identifying anyone.
+function tildify(p) {
+  const home = os.homedir();
+  return typeof p === 'string' && p.startsWith(home) ? '~' + p.slice(home.length) : p;
+}
+
+function publicRepo(repo) {
+  return { ...repo, path: tildify(repo.path), realPath: undefined };
+}
+
+app.get('/api/repos', (req, res) => res.json(repos.map(publicRepo)));
 
 app.post('/api/repos', (req, res) => {
   const { repoPath, name } = req.body || {};
@@ -1625,7 +1637,7 @@ app.post('/api/repos', (req, res) => {
   const repo = { id: crypto.randomUUID(), path: resolved, name: name || path.basename(resolved), connectedAt: Date.now(), defaultBranch };
   repos.push(repo);
   saveRepos();
-  res.json(repo);
+  res.json(publicRepo(repo));
 });
 
 // Where clones land. Deliberately outside the factory's own checkout:
@@ -1801,7 +1813,7 @@ app.post('/api/repos/clone', async (req, res) => {
   repos.push(repo);
   saveRepos();
   broadcast('clone-progress', { url: redactSecrets(url), phase: 'Done', percent: 100, detail: '' });
-  res.json(repo);
+  res.json(publicRepo(repo));
 });
 
 app.delete('/api/repos/:id', (req, res) => {
@@ -2154,9 +2166,9 @@ app.get('/api/tasks/:id/report.pdf', (req, res) => {
   const doc = new PDFDocument({ margin: 50 });
   doc.pipe(res);
 
-  const CODITAS_VIOLET = '#9900E6';
-  const CODITAS_TEXT = '#171717';
-  const CODITAS_GREY = '#736A85';
+  const TT_VIOLET = '#9900E6';
+  const TT_TEXT = '#171717';
+  const TT_GREY = '#736A85';
 
   // PDFKit's standard Helvetica font uses WinAnsiEncoding, which covers
   // Windows-1252 (so em-dashes, curly quotes, middle dots all render fine —
@@ -2184,23 +2196,23 @@ app.get('/api/tasks/:id/report.pdf', (req, res) => {
   }
 
   const h1 = (text) => {
-    doc.moveDown(0.5).fontSize(20).fillColor(CODITAS_VIOLET).font('Helvetica-Bold').text(sanitizeForPdf(text));
-    doc.fillColor(CODITAS_TEXT).font('Helvetica');
+    doc.moveDown(0.5).fontSize(20).fillColor(TT_VIOLET).font('Helvetica-Bold').text(sanitizeForPdf(text));
+    doc.fillColor(TT_TEXT).font('Helvetica');
   };
   const h2 = (text) => {
-    doc.moveDown(0.8).fontSize(13).fillColor(CODITAS_TEXT).font('Helvetica-Bold').text(sanitizeForPdf(text));
+    doc.moveDown(0.8).fontSize(13).fillColor(TT_TEXT).font('Helvetica-Bold').text(sanitizeForPdf(text));
     doc.font('Helvetica');
   };
   const meta = (text) => {
-    doc.moveDown(0.2).fontSize(9).fillColor(CODITAS_GREY).font('Helvetica').text(sanitizeForPdf(text));
-    doc.fillColor(CODITAS_TEXT);
+    doc.moveDown(0.2).fontSize(9).fillColor(TT_GREY).font('Helvetica').text(sanitizeForPdf(text));
+    doc.fillColor(TT_TEXT);
   };
   const body = (text) => {
-    doc.moveDown(0.3).fontSize(10).fillColor(CODITAS_TEXT).font('Helvetica').text(sanitizeForPdf(text) || '(none)');
+    doc.moveDown(0.3).fontSize(10).fillColor(TT_TEXT).font('Helvetica').text(sanitizeForPdf(text) || '(none)');
   };
 
   h1('Software Factory — Project Report');
-  meta(`Generated ${new Date(Date.now()).toUTCString()} · Coditas`);
+  meta(`Generated ${new Date(Date.now()).toUTCString()} · Teen Tigada`);
 
   h2('1. Project Overview');
   body(`Repository: ${report.projectOverview.repo || 'N/A'}`);

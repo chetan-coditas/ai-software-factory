@@ -1,8 +1,6 @@
 # Software Factory Dashboard
 
-[![GitHub](https://img.shields.io/badge/GitHub-chetan--coditas%2Fai--software--factory-181717?logo=github)](https://github.com/chetan-coditas/ai-software-factory)
-
-A local, Coditas-branded web dashboard that connects to any git repository on
+A local, Teen Tigada-branded web dashboard that connects to any git repository on
 disk, takes a plain-text problem statement, and drives it through a governed
 six-agent pipeline — **Business Analyst → Architect (plan approval) →
 Development → Testing → Code Review → Documentation → Done → Push & PR →
@@ -152,7 +150,7 @@ synthetic one.
 ## Architecture / layers
 
 ```
-Browser (Coditas-branded board + detail/settings/report views)
+Browser (Teen Tigada-branded board + detail/settings/report views)
    │  fetch() for repos/tasks/models/agent-config, EventSource for live updates
    ▼
 Express HTTP + SSE layer   (server.js: app.get/post/delete, /events)
@@ -176,8 +174,8 @@ Local filesystem: the connected repo + dashboard/data/*.json (repos/tasks/agent-
 - **Frontend**: vanilla HTML/CSS/JS, no framework (`public/`) — a
   single-page app with four views (Dashboard, Project Detail, Settings,
   Report) toggled client-side, live via one `EventSource` connection.
-  Coditas brand CSS variables/fonts/logo throughout, pulled from the
-  official brand guidelines, not invented.
+  Teen Tigada brand CSS variables and fonts throughout, with no external
+  brand assets fetched at runtime.
 - **Backend**: a single Node.js file, `server.js` — Express for HTTP/static
   serving, `child_process.spawn`/`execSync` for every external process
   (OpenCode, git, gh, the repo's own test command), `pdfkit` for report
@@ -201,7 +199,7 @@ software-factory/
     └── public/
         ├── index.html            — page shell: Dashboard / Detail / Settings / Report views
         ├── app.js                — view switching, fetch/SSE wiring, rendering, forms
-        └── style.css             — Coditas-branded styling
+        └── style.css             — Teen Tigada-branded styling
     └── data/                     — runtime state, gitignored
         ├── repos.json
         ├── tasks.json
@@ -262,9 +260,8 @@ Confirmed working end-to-end through real execution — not just code review:
   where the revised plan was confirmed to actually incorporate the feedback
   (visible in real git history: `plan (round 1)`, `plan (round 2)` commits)
 - Automatic Push → PR → Merge against a real GitHub repo
-  (`chetan-coditas/ai-software-factory_cg`), independently verified via
-  `gh pr view` (`state: MERGED`), with the `chetan-allhealth` identity
-  confirmed untouched throughout
+  independently verified via `gh pr view` (`state: MERGED`), with the
+  committing identity confirmed untouched throughout
 - The server-restart resumability fix, against a real project that was
   genuinely stuck (not synthetic) after a restart
 - The `SF_PLAN_<slug>.md`-per-project fix for the merge-conflict bug it was

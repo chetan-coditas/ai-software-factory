@@ -151,6 +151,17 @@ $('#repo-form').addEventListener('submit', async (e) => {
 
 let browserCurrentPath = null;
 
+// The server collapses the home directory to ~ in what it serves, but the
+// folder browser has to navigate with real paths, so it shortens its own
+// display instead. HOME is learned from the first path the server tildifies.
+let homePrefix = null;
+function shortPath(p) {
+  if (typeof p !== 'string') return p;
+  const m = p.match(/^(\/Users\/[^/]+|\/home\/[^/]+)(\/|$)/);
+  if (m) { homePrefix = m[1]; return '~' + p.slice(m[1].length); }
+  return homePrefix && p.startsWith(homePrefix) ? '~' + p.slice(homePrefix.length) : p;
+}
+
 async function openFolderBrowser() {
   $('#folder-browser-overlay').classList.remove('hidden');
   await browseTo(null); // null -> server default (home directory)
@@ -174,7 +185,8 @@ async function browseTo(dir) {
 }
 
 function renderFolderBrowser(data) {
-  $('#folder-browser-path').textContent = data.path;
+  // Keep navigating with the real path; show one that names nobody.
+  $('#folder-browser-path').textContent = shortPath(data.path);
   const list = $('#folder-browser-list');
   list.innerHTML = '';
 
