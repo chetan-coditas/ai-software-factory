@@ -1015,6 +1015,10 @@ function buildTestingAgentPrompt(problemStatement) {
     'You are the Testing agent in a software factory pipeline. Do not change implementation code.',
     'Review the implementation already in this repository against the problem statement. Ensure test cases exist that cover the happy path and realistic edge cases. Add or extend test files only if real coverage gaps exist — do not pad with redundant tests.',
     '',
+    'BUG REPORTING: if, while testing, you find a genuine, reproducible defect in code that ALREADY existed before this change and is NOT needed for this problem statement, do not fix it and do not write a failing test for it. Report it so it can be tracked as its own ticket: end your response with one line per defect, exactly in the form',
+    'BUG: <short title> | <what is wrong, how to reproduce it, and where in the code>',
+    'Report at most 3. Do NOT report style nits, missing features, or defects in this change itself — defects in this change are fixed by the pipeline, not ticketed. If you find nothing, write no BUG lines.',
+    '',
     'Problem statement:',
     problemStatement,
   ].join('\n');
@@ -1256,6 +1260,65 @@ async function runDevelopmentPhase(repo, task) {
 }
 
 // Returns true on success, false if blocked (tests still failing).
+const MAX_BUG_TICKETS_PER_RUN = 3;
+
+// Bugs the Testing agent reported as "BUG: <title> | <details>" lines.
+function parseBugReports(text) {
+  const clean = String(text || '').replace(/\x1b\[[0-9;]*m/g, '');
+  const found = [];
+  const re = /^[ \t>*-]*BUG:[ \t]*(.+?)[ \t]*\|[ \t]*(.+)$/gim;
+  let m;
+  while ((m = re.exec(clean)) && found.length < MAX_BUG_TICKETS_PER_RUN) {
+    const title = m[1].trim().replace(/\s+/g, ' ').slice(0, 100);
+    const details = m[2].trim().slice(0, 1500);
+    // The prompt's own format example must never become a ticket.
+    if (!title || title.includes('<') || title.includes('>') || details.startsWith('<')) continue;
+    found.push({ title, details });
+  }
+  return found;
+}
+
+// Files each reported bug as a new project with the title "BUG: <title>". It is
+// queued like any other project, so it runs the whole lifecycle from the start
+// and, sitting behind this run in the repo's queue, branches off main AFTER
+// this project has merged.
+//
+// Bounded on purpose: a bug ticket's own Testing run does not file more
+// tickets (otherwise one flaky finding could spawn bugs forever), at most
+// MAX_BUG_TICKETS_PER_RUN per run, and a bug already open is not filed twice.
+function fileBugTickets(repo, task, agentText) {
+  const reports = parseBugReports(agentText);
+  if (!reports.length) return;
+  if (task.kind === 'bug') {
+    appendLog(task, 'testing', `[factory] Testing found ${reports.length} more defect(s), but bug tickets do not file further bugs. Noted here instead: ${reports.map((r) => r.title).join('; ')}\n`);
+    return;
+  }
+  task.bugTickets = task.bugTickets || [];
+  const norm = (s) => String(s).toLowerCase().replace(/^bug:\s*/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  for (const bug of reports) {
+    const open = tasks.some((t) => t.repoId === task.repoId && !['done', 'blocked', 'error'].includes(t.stage) && norm(t.problemStatement.split('\n')[0]) === norm(bug.title));
+    const alreadyFiled = task.bugTickets.some((b) => norm(b.title) === norm(bug.title));
+    if (open || alreadyFiled) {
+      appendLog(task, 'testing', `[factory] Bug "${bug.title}" is already an open ticket — not filing it again.\n`);
+      continue;
+    }
+    const origin = String(task.problemStatement || '').split('\n')[0].slice(0, 80);
+    const statement = [
+      `BUG: ${bug.title}`,
+      '',
+      bug.details,
+      '',
+      `Found by the Testing agent while working on "${origin}" (${task.slug}). Reproduce it, fix the root cause, and add a regression test.`,
+    ].join('\n');
+    const ticket = createAndQueueTask(task.repoId, statement, task.handsOff, { kind: 'bug', parentId: task.id, parentSlug: task.slug });
+    task.bugTickets.push({ id: ticket.id, slug: ticket.slug, title: bug.title });
+    recordDecision(task, 'testing', `Bug ticket filed: BUG: ${bug.title}`, bug.details.slice(0, 300));
+    appendLog(task, 'testing', `[factory] Filed ticket "BUG: ${bug.title}" (${ticket.slug}) — it starts from the beginning of the pipeline after this project.\n`);
+  }
+  saveTasks();
+  broadcastTask(task);
+}
+
 async function runTestingPhase(repo, task) {
   setStage(task, 'testing');
   setPhase(task, 'testing', 'active');
@@ -1263,6 +1326,7 @@ async function runTestingPhase(repo, task) {
   const coverageResult = await runOpenCode(repo.path, buildTestingAgentPrompt(effectiveBrief(task)), task, 'testing');
   commitIfChanges(repo.path, `SF: ${task.slug} - testing (coverage)`);
   recordDecision(task, 'testing', 'Test coverage reviewed/extended', truncate(coverageResult.text || '', 300));
+  fileBugTickets(repo, task, coverageResult.text);
 
   const toolchain = detectToolchain(repo.path);
   task.ecosystem = toolchain.ecosystem;
@@ -1956,12 +2020,10 @@ app.get('/api/tasks/:id', (req, res) => {
   res.json(serializeTask(task, { includeLog: true }));
 });
 
-app.post('/api/tasks', (req, res) => {
-  const { repoId, problemStatement, handsOff } = req.body || {};
-  if (!repoId || !problemStatement) return res.status(400).json({ error: 'repoId and problemStatement are required' });
-  const repo = repos.find((r) => r.id === repoId);
-  if (!repo) return res.status(404).json({ error: 'repo not found' });
-
+// One way to create a project, shared by the form and by the Testing agent
+// filing a bug ticket, so a bug ticket starts exactly like any other (queued,
+// then the full pipeline from the top).
+function createAndQueueTask(repoId, problemStatement, handsOff, extra = {}) {
   const id = crypto.randomUUID();
   const slug = `${slugify(problemStatement)}-${id.slice(0, 6)}`;
   const task = {
@@ -1982,12 +2044,21 @@ app.post('/api/tasks', (req, res) => {
     changeRequests: [],
     assumptions: [],
     autonomous: AUTONOMOUS,
+    ...extra,
   };
   tasks.push(task);
   saveTasks();
   broadcast('task-created', serializeTask(task));
   enqueueTask(task);
-  res.json(serializeTask(task));
+  return task;
+}
+
+app.post('/api/tasks', (req, res) => {
+  const { repoId, problemStatement, handsOff } = req.body || {};
+  if (!repoId || !problemStatement) return res.status(400).json({ error: 'repoId and problemStatement are required' });
+  const repo = repos.find((r) => r.id === repoId);
+  if (!repo) return res.status(404).json({ error: 'repo not found' });
+  res.json(serializeTask(createAndQueueTask(repoId, problemStatement, handsOff)));
 });
 
 // A change request amends a project that is already under way (or already

@@ -345,6 +345,7 @@ function cardHtml(task, { history = false } = {}) {
   div.innerHTML = `
     <div class="project-card-header">
       <span class="project-slug">${escapeHtml(task.slug)}</span>
+      ${task.kind === 'bug' ? '<span class="status-badge status-bug" title="Filed by the Testing agent">Bug</span>' : ''}
       ${task.handsOff ? '<span class="status-badge status-hands-off">Hands-Off</span>' : ''}
       ${needsInput ? `<span class="status-badge status-awaiting">${task.stage === 'awaiting_clarification' ? 'Needs Answer' : 'Needs Approval'}</span>` : ''}
       ${stopped ? `<span class="status-badge status-${task.stage}">${escapeHtml(statusLabel(task.stage))}</span>` : ''}
@@ -591,6 +592,8 @@ function renderRunView() {
   const meta = [task.branch || '(no branch yet)'];
   if (task.baseBranch) meta.push(`base ${task.baseBranch}`);
   if (task.modelSwaps) meta.push(`${task.modelSwaps} model swap(s)`);
+  if (task.kind === 'bug' && task.parentSlug) meta.push(`bug ticket from ${task.parentSlug}`);
+  if (task.bugTickets && task.bugTickets.length) meta.push(`filed ${task.bugTickets.length} bug ticket(s)`);
   if (task.waitingForQuota) {
     const next = new Date(task.waitingForQuota.nextCheckAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     meta.push(`PAUSED: free quota used up, next check ${next}, resumes automatically`);

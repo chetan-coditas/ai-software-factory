@@ -190,6 +190,7 @@ main { width: 100%; padding: 20px 16px; }
 .status-badge.status-awaiting { background: #fffbeb; color: #b45309; }
 .status-badge.status-active { background: #f0f9ff; color: var(--tt-turquoise); }
 .status-badge.status-hands-off { background: #f3e8ff; color: var(--tt-violet); }
+.status-badge.status-bug { background: #fee2e2; color: #b91c1c; }
 
 /* ---------- detail view ---------- */
 
