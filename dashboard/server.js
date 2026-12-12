@@ -1010,18 +1010,33 @@ function buildDevelopmentFixPrompt(problemStatement, failureOutput) {
   ].join('\n');
 }
 
-function buildTestingAgentPrompt(problemStatement) {
-  return [
-    'You are the Testing agent in a software factory pipeline. Do not change implementation code.',
-    'Review the implementation already in this repository against the problem statement. Ensure test cases exist that cover the happy path and realistic edge cases. Add or extend test files only if real coverage gaps exist — do not pad with redundant tests.',
+function buildTestingAgentPrompt(problemStatement, task) {
+  const isBug = task && task.kind === 'bug';
+  const lines = [
+    'You are the Testing agent in a software factory pipeline, acting as a senior QA engineer with 15 years of experience testing web apps, mobile apps and backends. Do not change implementation code.',
+    'Test this change by hand against the RUNNING application, the way a careful human tester would. Do not install any new packages, browsers or tools: use only what the project and this machine already have (the app itself, curl, or node/python built-ins).',
     '',
-    'BUG REPORTING: if, while testing, you find a genuine, reproducible defect in code that ALREADY existed before this change and is NOT needed for this problem statement, do not fix it and do not write a failing test for it. Report it so it can be tracked as its own ticket: end your response with one line per defect, exactly in the form',
-    'BUG: <short title> | <what is wrong, how to reproduce it, and where in the code>',
-    'Report at most 3. Do NOT report style nits, missing features, or defects in this change itself — defects in this change are fixed by the pipeline, not ticketed. If you find nothing, write no BUG lines.',
+    'PROCEDURE',
+    '1. Read the problem statement and the code. Write numbered test cases (TC-01, TC-02, ...). Cover the happy path, boundary values, invalid and empty input, error handling, permissions/roles if the app has them, state transitions, and anything risky you can see (time zones, concurrency, repeated actions, data persistence).',
+    '2. Start the app (find the start command in package.json or the README). Use a free port via the PORT environment variable. Run it in the background and wait until it responds. Keep any scratch files in the OS temp folder, never in the repository.',
+    '3. Execute EVERY test case against the live app. Send real requests and read the real responses; for pages, fetch the HTML/JS and check the actual content. Record what actually happened. Never mark a case PASS without evidence (status code, response body, or observed output).',
+    '4. Stop the app process you started.',
+    '5. Only add or extend automated test files if there is a real coverage gap. Do not pad with redundant tests.',
     '',
-    'Problem statement:',
-    problemStatement,
-  ].join('\n');
+    'OUTPUT FORMAT',
+    'A markdown table with columns: ID | Test case | Steps | Expected | Actual | Result (PASS or FAIL). Then one line: SUMMARY: <n> passed, <m> failed.',
+    'BUG REPORTING: for each genuine, reproducible defect you confirmed while testing, end your response with one SINGLE line, exactly in the form',
+    'BUG: <short title> | Steps to reproduce: <steps>. Expected: <expected>. Actual: <actual>. Severity: <Critical|High|Medium|Low>',
+    'Report at most 3, most severe first. Do not report style nits or missing features that are out of scope. If you found no defects, write no BUG lines.',
+  ];
+  if (isBug) {
+    lines.push(
+      '',
+      'RETEST: this ticket was filed for the bug described in the problem statement below, and Development has tried to fix it. FIRST re-run that bug\'s exact reproduction steps against the running app and decide whether it is fixed. Then run a few regression checks around the fixed area. End your response with exactly one line, either "RETEST: PASS" or "RETEST: FAIL". Do not file new BUG lines for this same defect.'
+    );
+  }
+  lines.push('', 'Problem statement:', problemStatement);
+  return lines.join('\n');
 }
 
 function buildCodeReviewPrompt(problemStatement, diff) {
@@ -1260,6 +1275,19 @@ async function runDevelopmentPhase(repo, task) {
 }
 
 // Returns true on success, false if blocked (tests still failing).
+// When a bug ticket finishes, say so on the project that filed it, so the pair
+// reads as one story: found by Testing -> fixed by Development -> retested -> Done.
+function markBugTicketDone(task) {
+  if (task.kind !== 'bug' || !task.parentId) return;
+  const parent = tasks.find((t) => t.id === task.parentId);
+  if (!parent) return;
+  const entry = (parent.bugTickets || []).find((b) => b.id === task.id);
+  if (entry) entry.status = 'done';
+  appendLog(parent, parent.stage, `\n[factory] Bug ticket "${(entry && entry.title) || task.slug}" is fixed, retested and Done.\n`);
+  saveTasks();
+  broadcastTask(parent);
+}
+
 const MAX_BUG_TICKETS_PER_RUN = 3;
 
 // Bugs the Testing agent reported as "BUG: <title> | <details>" lines.
@@ -1311,7 +1339,7 @@ function fileBugTickets(repo, task, agentText) {
       `Found by the Testing agent while working on "${origin}" (${task.slug}). Reproduce it, fix the root cause, and add a regression test.`,
     ].join('\n');
     const ticket = createAndQueueTask(task.repoId, statement, task.handsOff, { kind: 'bug', parentId: task.id, parentSlug: task.slug });
-    task.bugTickets.push({ id: ticket.id, slug: ticket.slug, title: bug.title });
+    task.bugTickets.push({ id: ticket.id, slug: ticket.slug, title: bug.title, status: 'open' });
     recordDecision(task, 'testing', `Bug ticket filed: BUG: ${bug.title}`, bug.details.slice(0, 300));
     appendLog(task, 'testing', `[factory] Filed ticket "BUG: ${bug.title}" (${ticket.slug}) — it starts from the beginning of the pipeline after this project.\n`);
   }
@@ -1323,9 +1351,42 @@ async function runTestingPhase(repo, task) {
   setStage(task, 'testing');
   setPhase(task, 'testing', 'active');
 
-  const coverageResult = await runOpenCode(repo.path, buildTestingAgentPrompt(effectiveBrief(task)), task, 'testing');
+  let coverageResult = await runOpenCode(repo.path, buildTestingAgentPrompt(effectiveBrief(task), task), task, 'testing');
   commitIfChanges(repo.path, `SF: ${task.slug} - testing (coverage)`);
-  recordDecision(task, 'testing', 'Test coverage reviewed/extended', truncate(coverageResult.text || '', 300));
+
+  // A bug ticket is only done when its bug is really gone. The Testing agent
+  // re-runs the reproduction steps (RETEST: PASS/FAIL); on FAIL, Development
+  // gets the evidence and tries again, then Testing retests — bounded.
+  if (task.kind === 'bug') {
+    const retestVerdict = (text) => {
+      const m = /RETEST:\s*(PASS|FAIL)/i.exec(String(text || '').replace(/\x1b\[[0-9;]*m/g, ''));
+      return m ? m[1].toUpperCase() : 'UNKNOWN';
+    };
+    let verdict = retestVerdict(coverageResult.text);
+    let round = 0;
+    while (verdict === 'FAIL' && round < MAX_TEST_RETRIES) {
+      round++;
+      appendLog(task, 'testing', `[factory] Retest FAILED — the bug is still reproducible. Development fixing it (${round}/${MAX_TEST_RETRIES}), then Testing retests.\n`);
+      recordDecision(task, 'testing', `Retest failed (round ${round})`, truncate(coverageResult.text || '', 300));
+      await runOpenCode(repo.path, buildDevelopmentFixPrompt(effectiveBrief(task), `The Testing agent retested this bug after the previous fix and it is STILL reproducible. Testing report:\n${truncate(coverageResult.text || '', 2500)}`), task, 'development');
+      commitIfChanges(repo.path, `SF: ${task.slug} - bug fix attempt ${round}`);
+      coverageResult = await runOpenCode(repo.path, buildTestingAgentPrompt(effectiveBrief(task), task), task, 'testing');
+      commitIfChanges(repo.path, `SF: ${task.slug} - testing (retest ${round})`);
+      verdict = retestVerdict(coverageResult.text);
+    }
+    if (verdict === 'FAIL') {
+      task.blockedReason = 'Bug still reproducible after max fix attempts';
+      recordDecision(task, 'testing', 'Blocked', task.blockedReason);
+      setPhase(task, 'testing', 'blocked');
+      setStage(task, 'blocked');
+      return false;
+    }
+    if (verdict === 'UNKNOWN') appendLog(task, 'testing', '[factory] Testing did not state a RETEST verdict; continuing on the automated test result.\n');
+    recordDecision(task, 'testing', `Bug retest: ${verdict}`, truncate(coverageResult.text || '', 300));
+  }
+
+  task.manualTestReport = truncate(String(coverageResult.text || '').replace(/\x1b\[[0-9;]*m/g, ''), 6000);
+  recordDecision(task, 'testing', 'Manual testing executed', truncate(coverageResult.text || '', 300));
   fileBugTickets(repo, task, coverageResult.text);
 
   const toolchain = detectToolchain(repo.path);
@@ -1334,7 +1395,7 @@ async function runTestingPhase(repo, task) {
   if (!task.testCommand) {
     appendLog(task, 'testing', 'No test command detected for this repo — skipping test execution.\n');
     task.testResult = { skipped: true };
-    setPhaseOutput(task, 'testing', 'No test command detected.');
+    setPhaseOutput(task, 'testing', `No test command detected.${task.manualTestReport ? `\n\nManual test report:\n${task.manualTestReport}` : ''}`);
     setPhase(task, 'testing', 'complete');
     return true;
   }
@@ -1377,7 +1438,7 @@ async function runTestingPhase(repo, task) {
         'Tests passed',
         attempt === 0 ? `\`${task.testCommand}\` passed on the first run` : `\`${task.testCommand}\` passed after ${attempt} fix attempt(s)`
       );
-      setPhaseOutput(task, 'testing', `${task.testCommand} — passed`);
+      setPhaseOutput(task, 'testing', `${task.testCommand} — passed${task.manualTestReport ? `\n\nManual test report:\n${task.manualTestReport}` : ''}`);
       setPhase(task, 'testing', 'complete');
       return true;
     }
@@ -1643,6 +1704,7 @@ async function runTask(task) {
       `${task.planApproval.round} plan revision(s), ${task.modelSwaps || 0} model swap(s), review verdict: ${task.reviewResult.verdict}`
     );
     setStage(task, 'done');
+    markBugTicketDone(task);
 
     // Push, open a PR, and merge it automatically — no human click. A
     // failure here (no remote, gh error, etc.) is logged and surfaced via
