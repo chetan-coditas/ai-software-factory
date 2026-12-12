@@ -2133,7 +2133,10 @@ app.post('/api/tasks', (req, res) => {
   if (!repoId || !problemStatement) return res.status(400).json({ error: 'repoId and problemStatement are required' });
   const repo = repos.find((r) => r.id === repoId);
   if (!repo) return res.status(404).json({ error: 'repo not found' });
-  res.json(serializeTask(createAndQueueTask(repoId, problemStatement, handsOff)));
+  // A ticket logged by hand with a "BUG:" title is a bug ticket too: same badge,
+  // and its Testing phase retests the reproduction instead of just reviewing.
+  const extra = /^\s*BUG:/i.test(problemStatement) ? { kind: 'bug' } : {};
+  res.json(serializeTask(createAndQueueTask(repoId, problemStatement, handsOff, extra)));
 });
 
 // A change request amends a project that is already under way (or already
