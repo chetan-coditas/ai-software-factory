@@ -170,6 +170,52 @@ function setStage(task, stage) {
   broadcastTask(task);
 }
 
+// Real progress, not an animation.
+//
+// opencode prints its plan as a todo block and REPRINTS it every time an
+// item changes state:
+//
+//   # Todos
+//   [\u2713] Define shared types
+//   [\u2022] Implement GitExecutor      <- in progress
+//   [ ] Add unit tests
+//
+// So the last block in a phase's output is that phase's current state, and
+// counting it gives a percentage that means something. A spinner only ever
+// says "not dead yet"; this says how far in it is, which is the difference
+// between waiting and knowing whether to hit Finish now.
+function parseTodoProgress(text) {
+  const start = text.lastIndexOf('Todos');
+  if (start === -1) return null;
+
+  let done = 0;
+  let total = 0;
+  for (const raw of text.slice(start).split('\n').slice(1)) {
+    // Strip ANSI colour before looking for the marker.
+    const line = raw.replace(/\u001b\[[0-9;]*m/g, '').trim();
+    const m = line.match(/^\[(.)\]\s*(.*)$/);
+    if (!m) {
+      if (total) break;   // block ended
+      continue;           // blank lines between heading and first item
+    }
+    total += 1;
+    if (m[1] === '\u2713' || m[1].toLowerCase() === 'x') done += 1;
+  }
+  return total ? { done, total } : null;
+}
+
+function updateTodoProgress(task, stage) {
+  const phase = getPhase(task, stage);
+  if (!phase) return false;
+  const text = task.log.filter((l) => l.stage === stage).map((l) => l.text).join('');
+  const parsed = parseTodoProgress(text);
+  if (!parsed) return false;
+  if (phase.todoDone === parsed.done && phase.todoTotal === parsed.total) return false;
+  phase.todoDone = parsed.done;
+  phase.todoTotal = parsed.total;
+  return true;
+}
+
 function appendLog(task, stage, text) {
   if (!text) return;
   const entry = { ts: Date.now(), stage, text: String(text) };
@@ -177,6 +223,12 @@ function appendLog(task, stage, text) {
   if (task.log.length > MAX_LOG_LINES) task.log = task.log.slice(-MAX_LOG_LINES);
   saveTasks();
   broadcast('log', { taskId: task.id, stage, text: entry.text, ts: entry.ts });
+
+  // Only re-parse when the chunk could have changed the plan, so ordinary
+  // output does not pay for this on every line.
+  if (entry.text.includes('Todos') || entry.text.includes('[\u2713]') || entry.text.includes('[\u2022]')) {
+    if (updateTodoProgress(task, stage)) broadcastTask(task);
+  }
 }
 
 // Audit trail: WHY something happened, distinct from appendLog's raw output
