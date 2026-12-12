@@ -15,6 +15,27 @@ const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
 const AGENTS_FILE = path.join(DATA_DIR, 'agent-models.json');
 const ENV_FILE = path.join(WORKSPACE_ROOT, '.env');
 
+// ---------- env ----------
+// Loaded here, immediately after ENV_FILE is known and before anything else
+// reads process.env — FactoryFloor's constructor (below) and the clone
+// timeouts both read env synchronously at module-load time, so loading late
+// would freeze them with whatever the shell happened to already have set,
+// never what .env says.
+function loadEnvFile(file) {
+  if (!fs.existsSync(file)) return;
+  const text = fs.readFileSync(file, 'utf8');
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const idx = trimmed.indexOf('=');
+    if (idx === -1) continue;
+    const key = trimmed.slice(0, idx).trim();
+    const value = trimmed.slice(idx + 1).trim();
+    if (!(key in process.env)) process.env[key] = value;
+  }
+}
+loadEnvFile(ENV_FILE);
+
 // Default model as of 2026-12-12: the buildathon's own dedicated endpoint
 // (qwen3-coder-next via tokens.therixai.com), registered as a custom
 // "therixai" provider in opencode's global config
@@ -185,24 +206,7 @@ function syncFloor(task, announce) {
   } catch (e) { /* reporting must never break the pipeline */ }
 }
 
-// ---------- env ----------
-
-function loadEnvFile(file) {
-  if (!fs.existsSync(file)) return;
-  const text = fs.readFileSync(file, 'utf8');
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const idx = trimmed.indexOf('=');
-    if (idx === -1) continue;
-    const key = trimmed.slice(0, idx).trim();
-    const value = trimmed.slice(idx + 1).trim();
-    if (!(key in process.env)) process.env[key] = value;
-  }
-}
-loadEnvFile(ENV_FILE);
-
-// Declared after loadEnvFile so OPENCODE_BIN_DIR can be set in .env.
+// Declared after loadEnvFile (moved up top, near ENV_FILE) so OPENCODE_BIN_DIR can be set in .env.
 const OPENCODE_BIN_DIR = process.env.OPENCODE_BIN_DIR || path.join(os.homedir(), '.opencode', 'bin');
 
 // AUTONOMOUS mode removes every human gate: the Business Analyst commits to
