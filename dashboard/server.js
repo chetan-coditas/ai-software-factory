@@ -626,6 +626,94 @@ function testFilesChanged(repoPath, baseBranch) {
   return changedFiles(repoPath, baseBranch).filter((f) => TEST_FILE_PATTERNS.some((re) => re.test(f)));
 }
 
+// ---------- run log, committed into the repo ----------
+// The dashboard keeps the log in data/tasks.json, which nobody reviewing the
+// work will ever open. Writing it into the repository and committing it means
+// the whole run travels with the branch and is readable straight from the PR.
+const RUN_LOG_FILE = 'FACTORY-RUN-LOG.md';
+
+function renderRunLog(task, repo) {
+  const when = (ts) => (ts ? new Date(ts).toISOString().replace('T', ' ').slice(0, 19) : '--');
+  const out = [];
+  const h = (t) => out.push('', `## ${t}`, '');
+
+  out.push(`# Factory run log — ${task.slug || task.id}`, '');
+  out.push(`- Repository: ${repo ? repo.name : 'n/a'}`);
+  out.push(`- Branch: ${task.branch || 'n/a'} (from ${task.baseBranch || 'n/a'})`);
+  out.push(`- Status: ${task.stage}${task.testsFailing ? ' — TESTS FAILING' : ''}`);
+  out.push(`- Run mode: ${task.handsOff ? 'Hands-Off (fully autonomous)' : 'Interactive'}`);
+  out.push(`- Started: ${when(task.createdAt)}`);
+  out.push(`- Last update: ${when(task.updatedAt)}`);
+  if (task.prUrl) out.push(`- Pull request: ${task.prUrl}`);
+
+  h('Problem statement');
+  out.push(task.problemStatement || '(none)');
+
+  if ((task.changeRequests || []).length) {
+    h('Change requests received mid-run');
+    task.changeRequests.forEach((cr, i) => {
+      out.push(`**${i + 1}. Received ${when(cr.ts)}, during ${cr.receivedAtStage || 'unknown stage'}**`, '', cr.text, '');
+    });
+  }
+
+  h('Phases');
+  for (const ph of task.phases || []) {
+    out.push(`- **${ph.agent}** — ${ph.status}${ph.model ? ` (${ph.model})` : ''}`
+      + (ph.startedAt ? ` — ${when(ph.startedAt)} to ${when(ph.completedAt)}` : ''));
+  }
+
+  if ((task.decisionLog || []).length) {
+    h('Decisions');
+    for (const d of task.decisionLog) {
+      out.push(`- \`${when(d.ts)}\` **${d.stage || '-'}** — ${d.decision}${d.rationale ? `  \n  ${d.rationale.replace(/\n/g, ' ')}` : ''}`);
+    }
+  }
+
+  if ((task.assumptions || []).length) {
+    h('Assumptions made without being asked');
+    for (const a of task.assumptions) {
+      out.push(`- **${a.stage || '-'}** — ${a.assumption}${a.rationale ? `  \n  ${a.rationale.replace(/\n/g, ' ')}` : ''}`);
+    }
+  }
+
+  h('Tests');
+  if (!task.testResult) out.push('Did not reach the testing phase.');
+  else if (task.testResult.skipped) out.push('No test command could be set up for this repository.');
+  else {
+    out.push(`Command: \`${task.testResult.command}\``, `Exit code: ${task.testResult.code}`, '', '```', task.testResult.output || '', '```');
+  }
+
+  // The raw output, which is the point of the file.
+  h(`Full log (last ${MAX_LOG_LINES} entries)`);
+  let lastStage = null;
+  out.push('```');
+  for (const entry of task.log || []) {
+    if (entry.stage !== lastStage) {
+      out.push('', `--- ${AGENT_LABELS[entry.stage] || entry.stage} ---`);
+      lastStage = entry.stage;
+    }
+    out.push(String(entry.text).replace(/\u001b\[[0-9;]*[A-Za-z]/g, '').replace(/\n+$/, ''));
+  }
+  out.push('```');
+
+  out.push('', '_Written by the Software Factory at the end of the run._', '');
+  return out.join('\n');
+}
+
+// Never allowed to break a run: a missing log is an annoyance, a thrown
+// exception here would cost the push and the PR.
+function writeAndCommitRunLog(repo, task) {
+  try {
+    fs.writeFileSync(path.join(repo.path, RUN_LOG_FILE), renderRunLog(task, repo));
+    const committed = commitIfChanges(repo.path, `SF: ${task.slug} - run log`);
+    appendLog(task, task.stage, `[factory] Run log written to ${RUN_LOG_FILE}${committed ? ' and committed.' : ' (nothing new to commit).'}\n`);
+    return true;
+  } catch (e) {
+    appendLog(task, task.stage, `[factory] Could not write the run log: ${String((e && e.message) || e)}\n`);
+    return false;
+  }
+}
+
 // ---------- push / PR / merge ----------
 // Fully automatic — fires right after a project reaches Done, no human
 // click. This was a later, explicit change from an original manual-gate
@@ -716,6 +804,9 @@ async function mergePullRequest(repoPath, prNumber) {
 
 async function pushAndCreatePR(repo, task) {
   if (task.prUrl) return;
+  // Before the remote check, so the log is committed locally even when there
+  // is nowhere to push it.
+  writeAndCommitRunLog(repo, task);
   if (!hasRemote(repo.path)) {
     throw new Error('This repo has no git remote configured — nothing to push to.');
   }
@@ -1575,6 +1666,9 @@ function enqueueTask(task) {
     task.error = String((e && e.message) || e);
     closeOpenPhases(task);
     appendLog(task, 'error', task.error);
+    // A failed run is exactly the one worth having a log for.
+    const failedRepo = repos.find((r) => r.id === task.repoId);
+    if (failedRepo && task.branch) writeAndCommitRunLog(failedRepo, task);
     saveTasks();
     broadcastTask(task);
     // Not setStage(), so the reporter has to be told here: a dead run must

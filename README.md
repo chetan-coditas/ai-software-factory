@@ -1,282 +1,212 @@
-# Software Factory Dashboard
+# Software Factory — Teen Tigada
 
-A local, Teen Tigada-branded web dashboard that connects to any git repository on
-disk, takes a plain-text problem statement, and drives it through a governed
-six-agent pipeline — **Business Analyst → Architect (plan approval) →
-Development → Testing → Code Review → Documentation → Done → Push & PR →
-Merge** — using [OpenCode](https://opencode.ai) against free (or paid, with a
-warning) OpenRouter models. Progress shows live on a phase-columns board with
-no manual refresh needed.
-
-You don't write code yourself here — you connect a repo, describe what you
-want, answer the occasional clarifying question, approve (or revise) the
-plan, and watch the rest run. See `../PLAN.md` for the one-page plan (agents /
-checks / status reporting); this file is the implementation detail
-underneath it.
-
-## What it does
-
-1. **Connect a repo** — paste an absolute path, or use the **Browse...**
-   button (a server-side folder picker — a plain `<input type=file>` can't
-   expose an absolute path, so this lists real directories from the backend
-   instead, flagging which ones are already git repos). The dashboard
-   records the repo's real default branch (via `origin/HEAD`, or a live
-   `ls-remote` if that's not cached locally — never just "whatever's
-   currently checked out," which was the source of a real bug: see "Lessons
-   learned" below).
-2. **Submit a problem statement** — a project is created and the pipeline
-   starts immediately.
-3. **Business Analyst** — reads the problem statement and either asks
-   **exactly one** short clarifying question (never a batch) or, once it has
-   enough information, writes a full requirements document. Capped at 3
-   clarification rounds (`MAX_CLARIFICATION_ROUNDS`) — after that it proceeds
-   using its best judgement, explicitly flagged as an assumption.
-4. **Architect** — writes a technical plan (`SF_PLAN_<slug>.md`, one file per
-   project — deliberately not a single shared filename, after an earlier
-   version caused real merge conflicts between unrelated projects) and
-   **pauses for human approval**. Approve it, or request changes with
-   feedback; a rejection feeds your feedback back to the Architect for a
-   revised draft, capped at 3 revision rounds (`MAX_PLAN_REVISIONS`).
-5. **Development** implements the approved plan. **Testing** reviews/extends
-   test coverage, then runs the repo's auto-detected test command for real,
-   feeding failures back to Development for a fix (up to
-   `MAX_TEST_RETRIES` = 2) before giving up and marking the project
-   **Blocked**. **Code Review** checks the real diff, returns CLEAN/ISSUES,
-   and gets one fix-and-re-review retry on ISSUES (`MAX_REVIEW_RETRIES` = 1)
-   before proceeding to Done regardless — the verdict is always visible, not
-   a silent pass-through. **Documentation** makes one consolidated pass
-   (not one call per phase, to keep free-tier usage bounded) producing the
-   human-readable narrative used in the final report.
-6. **Push, Create PR, and Merge — fully automatic** the moment a project
-   reaches Done. No click, no confirmation dialog. This was **not** the
-   original design (see "Design choices"); if the repo has no remote, this
-   step is skipped and logged, not treated as an error. Manual
-   `/pr`/`/merge` endpoints remain as a fallback.
-7. **Final report**, once Done: a 12-section human-readable report
-   (overview, requirements, clarifications, plan, phase-by-phase detail,
-   architecture, development summary, testing, code review, documentation,
-   pending issues, final status) with a **Download PDF** button that
-   generates a real PDF on demand via `pdfkit`.
-8. **Settings page**: per-agent model selection (Business Analyst, Architect,
-   Development, Testing, Code Review, Documentation each independently
-   configurable), populated from OpenRouter's live catalog. Picking a
-   non-free model shows an explicit cost warning before you can save it.
-9. **Everything streams live** over Server-Sent Events — phase transitions,
-   every line of agent/test output, model swaps — pushed to the browser as
-   they happen.
-
-Only Push/Create PR/Merge ever touch a remote, and only for the repo you
-explicitly connected.
-
-## Resumability (a real bug, fixed, not a hypothetical)
-
-Each paused project (`awaiting_clarification`/`awaiting_approval`) used to be
-held open purely by an in-memory JavaScript `Promise`. Restarting the server
-killed that Promise while the project's *persisted* state still said
-"waiting for you" — clicking Approve/Answer reached the server correctly but
-had nothing left to resume, so it silently did nothing. Fixed for real: on
-every startup, the server re-enters the pipeline for any non-terminal
-project; the Business Analyst/Architect phases detect they're resuming into
-an already-active pause and skip straight back to waiting instead of
-re-asking or redrafting. Verified against a real stuck project, not a
-synthetic one.
-
-## Design choices (and why)
-
-- **Business Analyst and Architect gate; Development/Testing/Code
-  Review/Documentation don't.** This is a deliberate split, not an
-  oversight: a human should see and approve *what* gets built and *how*
-  before any code is written, but once that's settled, the execution phases
-  run unattended for speed.
-- **Review gates once, then stops insisting.** An `ISSUES` verdict triggers
-  exactly one fix-and-re-review cycle. If still `ISSUES` after that, the
-  project proceeds to Done anyway — recorded and visible, never hidden, but
-  not a quality bar that can block a project forever.
-- **Push/PR/Merge run fully automatically — this was explicitly requested,
-  reversing an earlier manual-gate design.** Pushing to a remote and merging
-  into a shared branch are the two actions in this whole system that are
-  genuinely hard to fully undo. That gate was removed at explicit user
-  request, for repos the user owns and connects deliberately. If you connect
-  a repo with other collaborators, or one where a bad merge actually
-  matters, know that this tool merges to the default branch with **zero**
-  review step the moment a project finishes.
-- **One Documentation pass, not one per phase.** Real rate limits have been
-  observed on this session's free-tier usage; an extra LLM call per phase
-  for documentation wasn't worth the added exposure to those limits.
-- **Per-project plan filenames (`SF_PLAN_<slug>.md`), not a shared
-  `SF_PLAN.md`.** A shared filename meant every project's Architect phase
-  rewrote the exact same file, which merged fine the first time and then
-  produced a real, reproduced merge conflict the moment two projects'
-  branches diverged even slightly. Fixed by giving every project its own
-  plan file.
-
-## Pipeline internals (what's actually running)
-
-- **OpenCode invocation**: `opencode run -m <model> --auto --dir <repoPath>
-  "<prompt>"`, spawned with `cwd` also set to the repo path and `stdin`
-  closed. `--auto` is required — without it, OpenCode can hang indefinitely
-  waiting for a permission approval that never arrives over a plain spawned
-  process (confirmed: an early version hung the full 5-minute timeout).
-  `--dir` is required defensively in addition to `cwd` — without it, a real
-  run once wrote files into the dashboard's own source tree instead of the
-  connected repo.
-- **Per-agent model + automatic free-model fallback**: each phase reads its
-  own configured model from `agentModels` (backed by
-  `dashboard/data/agent-models.json`, editable via Settings). If a call
-  fails with a rate-limit-shaped error on that agent's *configured* model
-  specifically, it swaps to `FALLBACK_MODEL` for the rest of that phase —
-  confirmed triggering on the very first request of multiple real runs, not
-  a hypothetical path.
-- **Test detection** (`detectTestCommand`): `package.json` → `npm test`;
-  `Package.swift` → `swift test`; `go.mod` → `go test ./...`; `Gemfile` →
-  `bundle exec rspec`; `pytest.ini`/`pyproject.toml`/`setup.cfg` → `pytest`
-  (or `unittest discover` if `pytest` isn't actually installed); any
-  `test_*.py`/`*_test.py` in the repo root → `unittest discover`; otherwise
-  Testing's execution step is skipped (not failed).
-- **Push / PR / Merge** (`pushBranch`, `createPullRequest`,
-  `mergePullRequest`, wrapped by `pushAndCreatePR`/`mergeExistingPR`): plain
-  `git push` plus the `gh` CLI, requiring `gh` installed and authenticated.
-  `syncLocalBranch` fast-forwards the local default branch after every merge
-  — without it, the next project would branch off stale content, which is
-  exactly what caused the `SF_PLAN.md` conflict mentioned above.
-- **Optional per-repo GitHub identity override** (`GITHUB_PAT_OVERRIDE` in
-  `.env`): lets `gh`/`git push` operate as a different GitHub account than
-  whatever `gh auth status` shows as globally active, via a per-command
-  token/header, never touching that global session. Built so this tool could
-  operate on a personal account's repo without ever touching a separate
-  client-project account's session — verified untouched before and after,
-  repeatedly.
-
-## Architecture / layers
+A local dashboard that turns a plain-English problem statement into a reviewed,
+tested, merged pull request. You connect a git repo, describe what you want, and
+six AI agents do the rest on a branch of their own.
 
 ```
-Browser (Teen Tigada-branded board + detail/settings/report views)
-   │  fetch() for repos/tasks/models/agent-config, EventSource for live updates
-   ▼
-Express HTTP + SSE layer   (server.js: app.get/post/delete, /events)
-   │
-   ▼
-Pipeline orchestration     (server.js: runTask + 6 phase functions, enqueueTask, repoQueues)
-   │  one queue per connected repo — projects on the same repo run
-   │  sequentially; different repos run concurrently
-   │  pause/resume via pendingResolvers Map, re-armed on server startup
-   ▼
-┌─────────────┬─────────────────┬──────────────────┬─────────────┐
-│ OpenCode     │ Test runner      │ Git layer         │ PDF/report   │
-│ runner       │ (detect + run    │ (branch, commit,  │ generation   │
-│ (+ fallback) │  shell command)  │  push/PR/merge)   │ (pdfkit)     │
-└─────────────┴─────────────────┴──────────────────┴─────────────┘
-   │
-   ▼
-Local filesystem: the connected repo + dashboard/data/*.json (repos/tasks/agent-models state)
+Business Analyst → Architect → Development → Testing → Code Review → Documentation
+                                      ↓
+                        branch → commits → PR → merge
 ```
 
-- **Frontend**: vanilla HTML/CSS/JS, no framework (`public/`) — a
-  single-page app with four views (Dashboard, Project Detail, Settings,
-  Report) toggled client-side, live via one `EventSource` connection.
-  Teen Tigada brand CSS variables and fonts throughout, with no external
-  brand assets fetched at runtime.
-- **Backend**: a single Node.js file, `server.js` — Express for HTTP/static
-  serving, `child_process.spawn`/`execSync` for every external process
-  (OpenCode, git, gh, the repo's own test command), `pdfkit` for report
-  generation, no database — state is three flat JSON files
-  (`data/repos.json`, `data/tasks.json`, `data/agent-models.json`), reloaded
-  into memory on startup and rewritten on every mutation.
+Every run is autonomous by default. You watch it on a live board; you don't have
+to touch it.
 
-## Directory structure
+---
 
-```
-software-factory/
-├── .claude/settings.local.json   — disables the Claude Code auto-mode
-│                                    classifier for this folder only; gitignored
-├── .env / .env.example           — OPENROUTER_API_KEY, optional GITHUB_PAT_OVERRIDE
-├── .gitignore
-├── PLAN.md                       — the paper plan: agents / checks / status reporting
-├── README.md                     — this file
-└── dashboard/
-    ├── server.js                 — everything described above
-    ├── package.json              — express, pdfkit
-    └── public/
-        ├── index.html            — page shell: Dashboard / Detail / Settings / Report views
-        ├── app.js                — view switching, fetch/SSE wiring, rendering, forms
-        └── style.css             — Teen Tigada-branded styling
-    └── data/                     — runtime state, gitignored
-        ├── repos.json
-        ├── tasks.json
-        └── agent-models.json
-```
+## What each agent does
 
-## Quickstart
+| Agent | Produces |
+|---|---|
+| **Business Analyst** | Requirements doc: restated problem, numbered acceptance criteria, an explicit edge-case and failure-mode list, and any assumptions it had to make. Asks at most one clarifying question at a time, max 3 rounds. |
+| **Architect** | A technical plan written to `SF_PLAN_<slug>.md`, including where each edge case is handled. Max 3 revision rounds. |
+| **Development** | The implementation **and its tests**, in one pass. |
+| **Testing** | Runs the suite. Fills coverage gaps only if Development didn't write tests. Sets up a test runner if the repo has none. Up to 2 fix attempts on failure. |
+| **Code Review** | Reviews the diff and must name the line handling each edge case, or flag it. 1 fix round. |
+| **Documentation** | Summarises what was built and why. |
+
+**A run never halts.** If tests are still red at the end, the run finishes anyway
+and the failure is flagged on the PR title, the PR body, the report and the live
+status. A halted run delivers nothing; a finished one with honest red tests is
+reviewable.
+
+---
+
+## Requirements
+
+- **Node 22.5+** — the token-usage reader needs `node:sqlite`. It runs on older Node; usage reporting just stays empty.
+- **[OpenCode](https://opencode.ai)** — the CLI that actually runs the agents
+- **[GitHub CLI](https://cli.github.com)**, authenticated (`gh auth login`) — for push, PR and merge
+- A model: a Therix AI key, an OpenRouter key, or both
+
+## Setup
+
+**1. Install**
 
 ```bash
-cd dashboard
-npm install
-npm start
+cd dashboard && npm install
 ```
 
-Open http://localhost:4747. Requires `OPENROUTER_API_KEY` in `.env` at this
-folder's root (copy `.env.example` and fill it in).
+**2. Register the model provider with OpenCode**
 
-## HTTP API
+Add this to `~/.config/opencode/opencode.jsonc`. The singular `provider` key with
+`npm`/`options` is the form that works — a `providers`/`package`/`settings` block
+also validates against the schema but never resolves.
 
-| Method | Path | Body | Notes |
-|---|---|---|---|
-| GET | `/api/browse` | — | `?dir=<path>` lists real subdirectories server-side, flags git repos; defaults to home directory |
-| GET | `/api/repos` | — | list connected repos |
-| POST | `/api/repos` | `{ repoPath, name? }` | validates path exists and has `.git`; captures real `defaultBranch` |
-| DELETE | `/api/repos/:id` | — | removes from the dashboard's list only |
-| GET | `/api/tasks` | — | list projects (log truncated to last 20 lines) |
-| GET | `/api/tasks/:id` | — | full project detail, including complete log |
-| POST | `/api/tasks` | `{ repoId, problemStatement }` | creates and immediately starts the project |
-| POST | `/api/tasks/:id/answer` | `{ answer }` | resolves a pending Business Analyst clarification |
-| POST | `/api/tasks/:id/approve` | `{ approved, feedback? }` | resolves a pending plan approval; feedback triggers a revision round |
-| POST | `/api/tasks/:id/pr` | — | manual fallback — `runTask` already calls this automatically on Done |
-| POST | `/api/tasks/:id/merge` | — | manual fallback — `runTask` already calls this automatically right after |
-| GET | `/api/tasks/:id/report` | — | structured report JSON |
-| GET | `/api/tasks/:id/report.pdf` | — | generates and streams a real PDF via `pdfkit` |
-| GET | `/api/models` | — | live OpenRouter model catalog, flags `:free` vs. paid |
-| GET | `/api/agent-config` | — | current per-agent model assignments |
-| POST | `/api/agent-config` | `{ agent, model }` | update one agent's model |
-| GET | `/events` | — | Server-Sent Events: `task-created`, `task-updated`, `log` |
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "therixai": {
+      "name": "Therix AI",
+      "npm": "@ai-sdk/openai-compatible",
+      "env": ["THERIXAI_API_KEY"],
+      "options": {
+        "baseURL": "https://tokens.therixai.com/v1",
+        "apiKey": "{env:THERIXAI_API_KEY}"
+      },
+      "models": { "qwen3-coder-next": { "name": "Qwen3 Coder Next" } }
+    }
+  }
+}
+```
 
-## Models
+Check it registered:
 
-Default model for all 6 agents (independently overridable via Settings):
-`openrouter/meta/muse-ember-1.1:free`, with automatic fallback to
-`openrouter/recursive/flint-v1.1:free` on rate-limit.
+```bash
+opencode models | grep therixai
+```
 
-(Previously `particle-ai/particle-1:free` as primary — pulled from
-OpenRouter's free tier entirely on 2026-12-10, confirmed live against their
-API, not just a rate limit. Swapped to the model that had already proven
-reliable across many real runs.) OpenRouter's free-model catalog changes
-often — the Settings page always reflects the live catalog, not a hardcoded
-list.
+**3. Add your keys**
 
-## Verified vs. not yet exercised
+```bash
+cp .env.example .env
+```
 
-Confirmed working end-to-end through real execution — not just code review:
-- Full 6-phase pipeline on a real project, including a genuine Business
-  Analyst clarifying question and a plan **rejection + revision** round
-  where the revised plan was confirmed to actually incorporate the feedback
-  (visible in real git history: `plan (round 1)`, `plan (round 2)` commits)
-- Automatic Push → PR → Merge against a real GitHub repo
-  independently verified via `gh pr view` (`state: MERGED`), with the
-  committing identity confirmed untouched throughout
-- The server-restart resumability fix, against a real project that was
-  genuinely stuck (not synthetic) after a restart
-- The `SF_PLAN_<slug>.md`-per-project fix for the merge-conflict bug it was
-  built to prevent, confirmed via a clean automatic merge on the next run
-- PDF report generation, including catching and fixing a real glyph
-  rendering bug (`→` rendered as mojibake under PDFKit's default font)
-- Node and Python test-detection paths; the `/api/browse` folder picker
-  against real directories
+Fill in `THERIXAI_API_KEY` and/or `OPENROUTER_API_KEY`. `.env` is gitignored.
 
-Implemented but **not yet exercised for real**:
-- Swift, Go, and Ruby test-detection paths
-- The Business Analyst's clarification-round cap and the Architect's
-  revision-round cap actually being hit (every real run so far resolved
-  well before the cap)
-- The Settings page's paid-model warning banner, visually (the underlying
-  `free` flag from `/api/models` is confirmed correct; the UI behavior
-  hasn't been clicked through in a real browser by the agent building it —
-  only verified by the end user)
+**4. Run**
+
+```bash
+cd dashboard && npm start
+```
+
+Open <http://localhost:4747>.
+
+> The server reads `.env` once at boot. After any change to it, restart — the
+> startup line tells you what it picked up.
+
+---
+
+## Using it
+
+**Connect a repo** — paste an absolute path, use **Browse...**, or clone from a
+URL. The dashboard records the repo's real default branch from `origin/HEAD`,
+never whatever happens to be checked out.
+
+**Describe the work** — plain English, or upload a `.md` requirements file. The
+run starts immediately on a fresh `sf/<slug>` branch cut from the default branch.
+
+**Watch the board** — each project is a card that moves across phase columns.
+Click one for the live agent log, the plan, decisions and test output.
+
+**Hands-Off vs Interactive** — new projects are Hands-Off: no gates, plans
+auto-approve, assumptions get recorded instead of blocking on a question. Untick
+the box at submit time to approve the plan and answer questions yourself.
+
+**Change requests** — the box on the project page takes a mid-run amendment. The
+existing work is kept; the pipeline re-enters at Development on the same branch.
+It's recorded with the stage it arrived in, and appears in the report and the PR.
+
+**Finish now** — stops where it stands, commits whatever exists, and still pushes
+and opens the PR. Meant for a deadline.
+
+**Settings** — pick a different model per agent. Free models are the default and
+a paid one warns before saving.
+
+---
+
+## What a run leaves behind
+
+| | |
+|---|---|
+| `sf/<slug>` branch | One commit per phase, pushed |
+| Pull request | Opened and merged automatically, titled `[TESTS FAILING]` when red |
+| `FACTORY-RUN-LOG.md` | **Committed into the repo** — the full run: problem statement, change requests, phases, decisions, assumptions, test output and the raw agent log |
+| `SF_PLAN_<slug>.md` | The Architect's plan |
+| Report | 16 sections in-app, or **Download PDF** |
+
+---
+
+## Configuration
+
+All optional except the keys. Set in `.env`.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `THERIXAI_API_KEY` | — | Key for the default agent model (`therixai/qwen3-coder-next`) |
+| `OPENROUTER_API_KEY` | — | Key for OpenRouter models, including the rate-limit fallback |
+| `OPENCODE_BIN_DIR` | `~/.opencode/bin` | Where the `opencode` binary lives |
+| `SF_DASHBOARD_PORT` | `4747` | Port to serve on |
+| `SF_CLONE_DIR` | `~/Documents/AIPractice` | Where **Clone & Connect** puts repos |
+| `OPENCODE_TIMEOUT_MINUTES` | `30` | Ceiling on **one** agent call, not the whole run |
+| `AUTONOMOUS` | `true` | `false` makes Interactive the default for new projects |
+| `HUMAN_GATE_TIMEOUT_MS` | `900000` | How long an interactive run waits at a gate before proceeding on its own |
+| `GITHUB_PAT_OVERRIDE` | — | Push as a different GitHub account than `gh auth status` shows |
+| `CLONE_IDLE_TIMEOUT_MS` | `120000` | Abort a clone that stops producing output |
+| `CLONE_MAX_MS` | `3600000` | Hard ceiling on a clone |
+
+If a model hits its rate limit mid-phase the factory swaps to
+`openrouter/nvidia/nemotron-3-ultra-550b-a55b:free` and resumes the same phase.
+
+---
+
+## Factory Floor reporting
+
+For an event with a live organisers' screen. Set both and restart:
+
+```bash
+FACTORY_FLOOR_SERVER=<host or IP>   # → http://<host>:8787/v1/events
+FACTORY_TOKEN=<your team token>
+```
+
+Use `FACTORY_FLOOR_URL` instead if you're given a full URL.
+
+It then sends the stage list at startup, a `stage_change` on every transition, a
+heartbeat a minute carrying the newest line of agent output plus progress, tests
+and token usage, a `human_intervention` whenever a person steps in, and a final
+`done`.
+
+Leave either blank and reporting is off — the factory runs identically. It is
+capped at 24 messages a minute with a 5-second timeout, and **a reporting failure
+can never break a run**: if the server disappears mid-run the factory carries on
+and logs one line.
+
+Confirm which mode you're in from the startup line:
+
+```
+[factory-floor] reporting to http://.../v1/events every 60s
+[factory-floor] reporting off (no FACTORY_FLOOR_URL/FACTORY_FLOOR_SERVER)
+```
+
+---
+
+## Troubleshooting
+
+**Every run dies in the first phase** — no working model. Check the boot warning,
+then `opencode run -m therixai/qwen3-coder-next "say ok"`. `invalid or missing
+team token` means the key is wrong; this one does *not* trigger the fallback.
+
+**`Rate limit exceeded: free-models-per-day`** — OpenRouter's free tier is 50
+requests/day and resets at 00:00 UTC.
+
+**Reporting says "off" but the token is set** — the value didn't reach the
+process. It must be in `.env` at the repo root (not `dashboard/.env`), and the
+server must have been restarted since.
+
+**PR step fails** — `gh auth status`. The run still reaches Done; the branch and
+commits are intact and Push/Merge can be retried from the project page.
+
+**No tests ran** — the repo had no test command and the agent couldn't set one up.
+The report and the run log both say so rather than implying a green run.
