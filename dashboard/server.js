@@ -722,6 +722,10 @@ function buildEnv() {
   return {
     ...process.env,
     PATH: `${OPENCODE_BIN_DIR}:${process.env.PATH || ''}`,
+    // git runs with no terminal here. Asked for a password it would wait
+    // for input that can never arrive; this makes it fail and say so.
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ASKPASS: process.env.GIT_ASKPASS || 'echo',
   };
 }
 
@@ -1557,7 +1561,15 @@ function fetchOpenRouterModels() {
 
 const app = express();
 app.use(express.json());
-app.use(express.static(path.join(ROOT, 'public')));
+// This is a local dev tool whose files change under a running browser
+// several times an hour. A stale app.js against fresh index.html has
+// twice looked exactly like a hung dashboard, so nothing here is cached:
+// correctness beats a few saved kilobytes over localhost.
+app.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  next();
+});
+app.use(express.static(path.join(ROOT, 'public'), { etag: false, lastModified: false }));
 
 // Server-side folder browser for the "Browse..." picker in the Connect
 // Repository form. A plain <input type="file" webkitdirectory> can open the
@@ -1748,8 +1760,10 @@ app.post('/api/repos/clone', async (req, res) => {
     return res.status(409).json({ error: `${dest} already exists. Rename it, or give this clone a different nickname.` });
   }
 
+  const startedAt = Date.now();
   try {
     const safeUrl = redactSecrets(url);
+    console.log(`[clone] start ${safeUrl} -> ${dest}`);
     broadcast('clone-progress', { url: safeUrl, phase: 'Starting', percent: 0, detail: '' });
     await cloneRepo(url, dest, (p) => {
       broadcast('clone-progress', { url: safeUrl, phase: p.phase, percent: p.percent, detail: p.detail });
@@ -1757,7 +1771,13 @@ app.post('/api/repos/clone', async (req, res) => {
   } catch (e) {
     // Only ever remove the directory this request created.
     if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true });
-    return res.status(400).json({ error: `Clone failed: ${String((e && e.message) || e)}` });
+    const raw = String((e && e.message) || e);
+    const authish = /could not read Username|Authentication failed|terminal prompts disabled|Permission denied \(publickey\)|Repository not found/i.test(raw);
+    const hint = authish
+      ? ' — if this repo is private, the factory has no credential for it. Run `gh auth setup-git` so git can use your GitHub login, then try again.'
+      : '';
+    console.error(`[clone] FAILED ${redactSecrets(url)}: ${raw.slice(0, 300)}`);
+    return res.status(400).json({ error: `Clone failed: ${raw}${hint}` });
   }
 
   if (!isGitRepo(dest)) {
@@ -1773,6 +1793,7 @@ app.post('/api/repos/clone', async (req, res) => {
     clonedFrom: redactSecrets(url),
   };
 
+  console.log(`[clone] done ${redactSecrets(url)} in ${Math.round((Date.now() - startedAt) / 1000)}s`);
   const access = describePushAccess(dest);
   repo.canPush = access.canPush;
   repo.permission = access.permission;
